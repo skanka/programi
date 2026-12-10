@@ -48,6 +48,32 @@ except Exception:
     _ST_VER = (1, 32)
 WIDE = {"width": "stretch"} if _ST_VER >= (1, 49) else {"use_container_width": True}
 
+
+# ==========================================================
+# ЗАБРАНА ЗА АВТОМАТИЧЕН ПРЕВОД НА БРАУЗЪРА
+# ==========================================================
+# Google Translate в Chrome подменя текста в страницата; React (на който е
+# направен Streamlit) после не намира собствените си елементи и пада с
+# "NotFoundError: Failed to execute 'removeChild' on 'Node'". Затова страницата
+# се маркира като български текст, който не се превежда.
+def _no_browser_translate():
+    import streamlit.components.v1 as _components
+    _components.html("""<script>
+    try {
+      const d = window.parent.document;
+      d.documentElement.setAttribute("lang", "bg");
+      d.documentElement.setAttribute("translate", "no");
+      d.documentElement.classList.add("notranslate");
+      if (!d.querySelector('meta[name="google"]')) {
+        const m = d.createElement("meta"); m.name = "google"; m.content = "notranslate";
+        d.head.appendChild(m);
+      }
+    } catch (e) {}
+    </script>""", height=0)
+
+
+_no_browser_translate()
+
 # Работи ли програмата в Streamlit Community Cloud (там хранилището е в /mount/src)?
 IS_CLOUD = os.path.isdir("/mount/src") or os.environ.get("HRMS_CLOUD") == "1"
 

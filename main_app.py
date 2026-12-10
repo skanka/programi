@@ -8,6 +8,22 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
+# Забрана за автоматичния превод на Chrome — той чупи страниците на Streamlit
+# ("NotFoundError: Failed to execute 'removeChild' on 'Node'").
+import streamlit.components.v1 as components
+components.html("""<script>
+try {
+  const d = window.parent.document;
+  d.documentElement.setAttribute("lang", "bg");
+  d.documentElement.setAttribute("translate", "no");
+  d.documentElement.classList.add("notranslate");
+  if (!d.querySelector('meta[name="google"]')) {
+    const m = d.createElement("meta"); m.name = "google"; m.content = "notranslate";
+    d.head.appendChild(m);
+  }
+} catch (e) {}
+</script>""", height=0)
+
 # Стилизирано заглавие
 st.title("🧪 Централен лабораторен панел")
 st.subheader("Изберете необходимия софтуерен модул:")
