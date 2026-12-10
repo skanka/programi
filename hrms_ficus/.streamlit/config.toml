@@ -1,0 +1,12 @@
+[server]
+# позволява качване на големи .raw / .mzML файлове (в MB)
+maxUploadSize = 4000
+
+[client]
+# скрива бутона "Deploy" и менюто за разработчици
+toolbarMode = "minimal"
+
+[theme]
+base = "light"
+primaryColor = "#1c4fa1"
+secondaryBackgroundColor = "#f3f6fb"

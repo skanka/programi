@@ -1,0 +1,21 @@
+# кеш и временни файлове
+__pycache__/
+*.pyc
+lcms_cache/
+lcms_last_folder.txt
+
+# сурови данни от масспектрометъра (големи; не се качват)
+*.raw
+*.RAW
+*.mzML
+*.mzml
+*.mzXML
+*.sld
+
+# тайни (GitHub токен)
+.streamlit/secrets.toml
+
+# служебни
+.DS_Store
+Thumbs.db
+~$*.xlsx

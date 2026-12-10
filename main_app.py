@@ -27,6 +27,9 @@ with col1:
     if st.button("🧮 MS Calculator", use_container_width=True):
         st.switch_page("pages/MS Calculator.py")
 
+    if st.button("🔬 HRMS анализатор — Ficus carica", use_container_width=True):
+        st.switch_page("pages/HRMS Ficus carica.py")
+
 with col2:
     st.markdown("### 🧪 Физикохимия")
     if st.button("💧 Surface Tension", use_container_width=True):
