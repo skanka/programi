@@ -10,8 +10,10 @@ st.set_page_config(
 
 # Забрана за автоматичния превод на Chrome — той чупи страниците на Streamlit
 # ("NotFoundError: Failed to execute 'removeChild' on 'Node'").
-import streamlit.components.v1 as components
-components.html("""<script>
+def _no_browser_translate():
+    """Маркира страницата lang=bg / translate=no. Работи с новите (st.html с
+    JavaScript) и със старите версии на Streamlit (components.html)."""
+    js = """<script>
 try {
   const d = window.parent.document;
   d.documentElement.setAttribute("lang", "bg");
@@ -22,7 +24,22 @@ try {
     d.head.appendChild(m);
   }
 } catch (e) {}
-</script>""", height=0)
+</script>"""
+    import inspect
+    try:
+        if "unsafe_allow_javascript" in inspect.signature(st.html).parameters:
+            st.html(js, unsafe_allow_javascript=True)
+            return
+    except Exception:
+        pass
+    try:
+        import streamlit.components.v1 as _components
+        _components.html(js, height=0)
+    except Exception:
+        pass
+
+
+_no_browser_translate()
 
 # Стилизирано заглавие
 st.title("🧪 Централен лабораторен панел")

@@ -57,20 +57,32 @@ WIDE = {"width": "stretch"} if _ST_VER >= (1, 49) else {"use_container_width": T
 # "NotFoundError: Failed to execute 'removeChild' on 'Node'". Затова страницата
 # се маркира като български текст, който не се превежда.
 def _no_browser_translate():
-    import streamlit.components.v1 as _components
-    _components.html("""<script>
-    try {
-      const d = window.parent.document;
-      d.documentElement.setAttribute("lang", "bg");
-      d.documentElement.setAttribute("translate", "no");
-      d.documentElement.classList.add("notranslate");
-      if (!d.querySelector('meta[name="google"]')) {
-        const m = d.createElement("meta"); m.name = "google"; m.content = "notranslate";
-        d.head.appendChild(m);
-      }
-    } catch (e) {}
-    </script>""", height=0)
-
+    """Маркира страницата lang=bg / translate=no. Работи с новите (st.html с
+    JavaScript) и със старите версии на Streamlit (components.html)."""
+    js = """<script>
+try {
+  const d = window.parent.document;
+  d.documentElement.setAttribute("lang", "bg");
+  d.documentElement.setAttribute("translate", "no");
+  d.documentElement.classList.add("notranslate");
+  if (!d.querySelector('meta[name="google"]')) {
+    const m = d.createElement("meta"); m.name = "google"; m.content = "notranslate";
+    d.head.appendChild(m);
+  }
+} catch (e) {}
+</script>"""
+    import inspect
+    try:
+        if "unsafe_allow_javascript" in inspect.signature(st.html).parameters:
+            st.html(js, unsafe_allow_javascript=True)
+            return
+    except Exception:
+        pass
+    try:
+        import streamlit.components.v1 as _components
+        _components.html(js, height=0)
+    except Exception:
+        pass
 
 _no_browser_translate()
 
@@ -91,8 +103,13 @@ if "_nav_goto" in st.session_state:
 # записване ги запазва при смяна на работното място (папка, файл, настройки...).
 _NO_PERSIST = {"lc_run_auto", "lc_open_feat", "lc_man_open1", "lc_man_open2",
                "lc_batch_run", "lc_upload", "lc_back", "lc_install_thermo"}
+_PERSIST_PREFIXES = ("lc_", "keep_", "precursor_pick_", "precursor_manual_", "peak_sort",
+                     "spec_use_blank", "spec_blank_fold", "spec_blank_ppm", "s1", "s2", "s3",
+                     "quick_mz", "quick_mode", "quick_tol", "smiles_manual_input", "pred_mode",
+                     "min_frag_mass", "db_browse_q", "lib_up_mode", "save_project_choice",
+                     "save_note", "spec_lib_mirror")
 for _k in list(st.session_state.keys()):
-    if isinstance(_k, str) and _k.startswith(("lc_", "keep_")) and _k not in _NO_PERSIST:
+    if isinstance(_k, str) and _k.startswith(_PERSIST_PREFIXES) and _k not in _NO_PERSIST:
         try:
             st.session_state[_k] = st.session_state[_k]
         except Exception:
@@ -1210,15 +1227,32 @@ if PAGE == "lcms":
                                type=["raw", "mzml", "mzxml"], accept_multiple_files=True,
                                key="lc_upload")
         up_dir = os.path.join(lcms.DEFAULT_CACHE_DIR, "uploads")
+        # Качените файлове се помнят за цялата сесия — полето за качване се изпразва при
+        # смяна на раздела, но файловете остават заредени.
+        _remembered = st.session_state.setdefault("_lc_uploaded", [])
         for u in ups or []:
             os.makedirs(up_dir, exist_ok=True)
             dst = os.path.join(up_dir, os.path.basename(u.name))
             if not os.path.exists(dst) or os.path.getsize(dst) != u.size:
                 with open(dst, "wb") as fh:
                     fh.write(u.getbuffer())
-            lc_files.append(dst)
-        st.caption("За големи .raw файлове е по-бързо да посочиш папката — така файлът "
-                   "не се копира.")
+            if dst not in _remembered:
+                _remembered.append(dst)
+        lc_files = [p for p in _remembered if os.path.exists(p)]
+        if lc_files:
+            _r1, _r2 = st.columns([5, 1])
+            _r1.caption("📂 Заредени файлове (остават и при смяна на раздела): "
+                        + ", ".join(os.path.basename(p) for p in lc_files))
+            if _r2.button("🗑️ Изчисти", key="lcu_clear", help="Премахни всички качени файлове"):
+                for p in lc_files:
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+                st.session_state["_lc_uploaded"] = []
+                st.rerun()
+        st.caption("За големи .raw файлове на компютъра е по-бързо да посочиш папката — така "
+                   "файлът не се копира.")
 
     if lc_files:
         is_blank = lambda p: any(w in os.path.basename(p).lower() for w in ("blank", "бланк"))
@@ -2320,8 +2354,24 @@ if PAGE == "spectrum":
     with st.expander("📦 Batch режим — анализ на няколко спектъра наведнъж"):
         st.caption("Качи няколко файла едновременно — за всеки се използва пикът с най-висок "
                    "интензитет като прекурсор.")
-        batch_files = st.file_uploader("Качи няколко файла", type=["txt", "tsv", "csv"],
-                                       accept_multiple_files=True, key="batch")
+        _bf_new = st.file_uploader("Качи няколко файла", type=["txt", "tsv", "csv"],
+                                   accept_multiple_files=True, key="batch")
+        _bf_store = st.session_state.setdefault("_batch_files", {})
+        for _f in _bf_new or []:
+            _bf_store[_f.name] = _f.getvalue()
+
+        class _NamedBytes(io.BytesIO):
+            def __init__(self, name, data):
+                super().__init__(data)
+                self.name = name
+
+        batch_files = [_NamedBytes(n, d) for n, d in _bf_store.items()]
+        if batch_files:
+            _c1, _c2 = st.columns([5, 1])
+            _c1.caption("📂 Заредени: " + ", ".join(_bf_store))
+            if _c2.button("🗑️ Изчисти", key="batch_clear"):
+                st.session_state["_batch_files"] = {}
+                st.rerun()
         if batch_files:
             batch_rows = []
             progress_b = st.progress(0, text="Batch анализ...")
