@@ -8,3 +8,4 @@ pyteomics>=4.6
 lxml>=4.9
 rdkit>=2023.9
 streamlit-ketcher>=0.0.1
+fisher-py>=1.0

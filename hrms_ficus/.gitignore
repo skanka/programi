@@ -19,3 +19,6 @@ lcms_last_folder.txt
 .DS_Store
 Thumbs.db
 ~$*.xlsx
+
+# сривове на Mono (Linux)
+mono_crash*

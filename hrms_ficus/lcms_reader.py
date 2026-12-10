@@ -333,21 +333,58 @@ def _enum_name(v):
     return getattr(v, "name", None) or str(v).split(".")[-1]
 
 
-def thermo_reader_status():
-    """(налично?, съобщение) за директното четене на Thermo .raw."""
+_THERMO_STATUS = None
+
+
+def thermo_reader_status(force=False):
+    """(налично?, съобщение) за директното четене на Thermo .raw.
+
+    Проверката се прави в ОТДЕЛЕН процес: ако .NET/Mono средата е непълна, тя може
+    да срине целия процес (SIGABRT), а не просто да хвърли грешка — така сривът
+    остава в пробния процес, а програмата продължава.
+    """
+    global _THERMO_STATUS
+    if _THERMO_STATUS is not None and not force:
+        return _THERMO_STATUS
+    import sys
+    import importlib.util
+    if importlib.util.find_spec("fisher_py") is None:
+        _THERMO_STATUS = (False, "Пакетът fisher-py не е инсталиран.")
+        return _THERMO_STATUS
     try:
-        import fisher_py.raw_file_reader  # noqa: F401  (зарежда .NET)
-        return True, "Thermo RawFileReader (fisher_py) е наличен."
-    except ImportError:
-        return False, "Пакетът fisher_py не е инсталиран (pip install fisher-py)."
-    except Exception as e:  # pythonnet / .NET проблем
-        return False, f".NET средата не може да се зареди: {type(e).__name__}: {e}"
+        r = subprocess.run([sys.executable, "-W", "ignore", "-c",
+                            "import fisher_py.raw_file_reader; print('OK')"],
+                           capture_output=True, text=True, timeout=180)
+        if r.returncode == 0 and "OK" in r.stdout:
+            _THERMO_STATUS = (True, "Thermo RawFileReader (fisher_py) е наличен.")
+        else:
+            err = (r.stderr or r.stdout).strip().splitlines()
+            hint = ("липсва .NET среда — на Linux е нужен пакетът mono-complete"
+                    if os.name != "nt" else "проблем с .NET Framework / pythonnet")
+            _THERMO_STATUS = (False, f"fisher-py е инсталиран, но не може да зареди Thermo "
+                                     f"библиотеката ({hint}). {err[-1] if err else ''}")
+    except Exception as e:
+        _THERMO_STATUS = (False, f"Проверката на .NET средата не успя: {e}")
+    return _THERMO_STATUS
+
+
+def install_thermo_reader():
+    """pip install fisher-py в текущата Python среда. Връща (успех, изход)."""
+    import sys
+    r = subprocess.run([sys.executable, "-m", "pip", "install", "fisher-py"],
+                       capture_output=True, text=True, timeout=900)
+    global _THERMO_STATUS
+    _THERMO_STATUS = None
+    return r.returncode == 0, (r.stdout + r.stderr)[-1500:]
 
 
 def read_thermo_raw(path, max_peaks=600, progress=None):
     """Директно четене на Thermo .raw с официалния Thermo RawFileReader."""
-    from fisher_py.raw_file_reader import RawFileReaderAdapter
-    from fisher_py.data import Device
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")      # предупреждението на Mono < 6.12 е безобидно
+        from fisher_py.raw_file_reader import RawFileReaderAdapter
+        from fisher_py.data import Device
 
     raw = RawFileReaderAdapter.file_factory(path)
     try:
@@ -399,6 +436,37 @@ def read_thermo_raw(path, max_peaks=600, progress=None):
         except Exception:
             pass
     return b.build(path, "Thermo RawFileReader (директно .raw)")
+
+
+def read_thermo_raw_isolated(path, max_peaks=600, progress=None):
+    """Чете .raw в ОТДЕЛЕН процес и зарежда резултата от компактен .npz файл.
+
+    .NET/Mono средата живее само в този кратък процес: ако тя се срине (на Linux
+    Mono понякога пада при затваряне), това не засяга програмата и сървъра.
+    """
+    import sys
+    fd, tmp = tempfile.mkstemp(suffix=".npz")
+    os.close(fd)
+    try:
+        if progress:
+            progress(0.05)
+        r = subprocess.run([sys.executable, "-W", "ignore", os.path.abspath(__file__),
+                            "--read-raw", path, tmp, str(int(max_peaks))],
+                           capture_output=True, text=True, timeout=3600)
+        if not os.path.exists(tmp) or os.path.getsize(tmp) == 0 or "RAW_OK" not in r.stdout:
+            tail = (r.stderr or r.stdout).strip().splitlines()
+            raise RuntimeError(tail[-1] if tail else f"код {r.returncode}")
+        run = LCMSRun.load_npz(tmp)
+        run.path = path
+        run.backend = "Thermo RawFileReader (директно .raw)"
+        if progress:
+            progress(1.0)
+        return run
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
 
 # ---------- външни конвертори (резервен път за .raw) ----------
@@ -484,7 +552,7 @@ def open_run(path, max_peaks=600, use_cache=True, cache_dir=DEFAULT_CACHE_DIR, p
         ok, msg = thermo_reader_status()
         if ok:
             try:
-                run = read_thermo_raw(path, max_peaks, progress)
+                run = read_thermo_raw_isolated(path, max_peaks, progress)
             except Exception as e:
                 errors.append(f"директно четене: {type(e).__name__}: {e}")
         else:
@@ -510,10 +578,7 @@ def open_run(path, max_peaks=600, use_cache=True, cache_dir=DEFAULT_CACHE_DIR, p
                 errors.append(f"конвертиране: {e}")
         if run is None:
             raise RuntimeError(
-                "Thermo .raw файлът не може да бъде прочетен.\n- " + "\n- ".join(errors) +
-                "\n\nРешения: (1) инсталирай пакета: pip install fisher-py pythonnet; "
-                "(2) или инсталирай ProteoWizard (msconvert) / ThermoRawFileParser; "
-                "(3) или конвертирай файла до .mzML и го постави до .raw файла.")
+                "Thermo .raw файлът не може да бъде прочетен.\n- " + "\n- ".join(errors))
         run.notes = notes
     if cfile:
         try:
@@ -931,3 +996,24 @@ def subtract_blank_run(run, blank, polarity=None, ppm=10.0, rt_tol=0.1, fold=3.0
     sub.blank_name = blank.name
     sub.n_removed = n_removed
     return sub
+
+
+# ==========================================================
+# КОМАНДЕН РЕД — използва се от read_thermo_raw_isolated
+# ==========================================================
+if __name__ == "__main__":
+    import sys
+    if len(sys.argv) == 5 and sys.argv[1] == "--read-raw":
+        try:
+            _run = read_thermo_raw(sys.argv[2], int(sys.argv[4]))
+            _run.save_npz(sys.argv[3])
+            if not sys.argv[3].endswith(".npz") and os.path.exists(sys.argv[3] + ".npz"):
+                os.replace(sys.argv[3] + ".npz", sys.argv[3])
+            print("RAW_OK", flush=True)
+            code = 0
+        except Exception as _e:
+            print(f"{type(_e).__name__}: {_e}", file=sys.stderr, flush=True)
+            code = 1
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)        # без финализиране на .NET (Mono може да падне при изход)

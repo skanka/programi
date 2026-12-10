@@ -64,7 +64,7 @@ if "_nav_goto" in st.session_state:
 # Streamlit забравя стойностите на полетата, които не са на екрана. Повторното им
 # записване ги запазва при смяна на работното място (папка, файл, настройки...).
 _NO_PERSIST = {"lc_run_auto", "lc_open_feat", "lc_man_open1", "lc_man_open2",
-               "lc_batch_run", "lc_upload", "lc_back"}
+               "lc_batch_run", "lc_upload", "lc_back", "lc_install_thermo"}
 for _k in list(st.session_state.keys()):
     if isinstance(_k, str) and _k.startswith(("lc_", "keep_")) and _k not in _NO_PERSIST:
         try:
@@ -1025,7 +1025,7 @@ FORMATS_MD = '''
   който `start.bat` инсталира) — само в локалната версия под Windows. Ако това не стане,
   програмата ползва `.mzML` със същото име в папката или конвертира сама, ако на компютъра има
   ProteoWizard (msconvert) или ThermoRawFileParser.
-* В облачната версия (Streamlit Cloud) качвай `.mzML` — конвертирай с msconvert.
+* В облачната версия (Streamlit Cloud) файловете се качват — .raw и .mzML.
 * `.sld` файловете са секвенции на Xcalibur — не съдържат спектри и не са нужни.
 * Първото отваряне на голям .raw отнема време; после се пази компактно копие в `lcms_cache`.
 
@@ -1158,10 +1158,9 @@ if PAGE == "lcms":
                "ако няма MS/MS) и го идентифицира спрямо базата.")
 
     if IS_CLOUD:
-        st.info("☁️ Облачна версия: тук няма достъп до папките на компютъра ти и Thermo .raw "
-                "не може да се чете директно (няма Windows/.NET). Качи .mzML файлове "
-                "(конвертирай .raw с ProteoWizard msconvert) или ползвай локалната версия "
-                "(start.bat) за .raw.")
+        st.info("☁️ Облачна версия: няма достъп до папките на компютъра ти — качи файловете "
+                "(.raw или .mzML). Големи файлове (> ~300 MB) е по-добре да се анализират в "
+                "локалната версия (start.bat), заради ограничената памет в облака.")
     lc_src = st.radio("Откъде:", ["📁 Папка на компютъра", "⬆️ Качи файл"],
                       horizontal=True, key="lc_src", index=1 if IS_CLOUD else 0)
     lc_files = []
@@ -1258,9 +1257,27 @@ if PAGE == "lcms":
             st.error(f"Файлът не може да бъде прочетен:\n\n{e}")
             ok_thermo, msg_thermo = lcms.thermo_reader_status()
             if lc_path.lower().endswith(".raw") and not ok_thermo:
-                st.info("За директно четене на Thermo .raw: затвори програмата и стартирай "
-                        "отново `start.bat` — той инсталира пакета `fisher-py`. "
-                        f"Техническа причина: {msg_thermo}")
+                if IS_CLOUD:
+                    st.info("☁️ В облака четецът за .raw се инсталира при обновяване на "
+                            "приложението (пакетите `fisher-py` от requirements.txt и "
+                            "`mono-complete` от packages.txt). Ако току-що е обновено, изчакай "
+                            "да приключи инсталацията и презареди (Reboot app от менюто ⋮). "
+                            "Междувременно: качи .mzML (конвертиран с ProteoWizard msconvert).")
+                else:
+                    st.info("За директно четене на Thermo .raw е нужен пакетът `fisher-py`. "
+                            "Инсталирай го с бутона (веднъж), после спри програмата и я пусни "
+                            "отново. Алтернатива: `.mzML` файл със същото име до .raw файла.")
+                    if st.button("📦 Инсталирай четеца за Thermo .raw (fisher-py)",
+                                 key="lc_install_thermo"):
+                        with st.spinner("Инсталиране на fisher-py…"):
+                            ok_i, out_i = lcms.install_thermo_reader()
+                        if ok_i:
+                            st.success("Инсталиран. Спри програмата (затвори черния прозорец) "
+                                       "и я пусни отново, после отвори файла пак.")
+                        else:
+                            st.error("Инсталирането не успя:")
+                            st.code(out_i)
+                st.caption(f"Техническа причина: {msg_thermo}")
 
         blank_run = None
         if run is not None and blank_path and blank_path != lc_path:
