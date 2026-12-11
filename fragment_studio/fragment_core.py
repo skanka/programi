@@ -682,7 +682,7 @@ def nearest_peak(mz, peaks_df, tol_ppm=None):
 # РИСУВАНЕ
 # ==========================================================
 def draw_svg(mol, width=520, height=380, atom_idx=False, bond_idx=False, highlight_atoms=None,
-             highlight_bonds=None, cut_bonds=None, legend=""):
+             highlight_bonds=None, cut_bonds=None, legend="", lost_atoms=None):
     """SVG на структурата; по избор номера на атомите/връзките, оцветен фрагмент
     (синьо) и разкъсани връзки (червено)."""
     from rdkit.Chem import rdDepictor
@@ -700,6 +700,15 @@ def draw_svg(mol, width=520, height=380, atom_idx=False, bond_idx=False, highlig
     hb = list(highlight_bonds or [])
     acol = {a: (0.62, 0.77, 0.98) for a in ha}
     bcol = {b: (0.62, 0.77, 0.98) for b in hb}
+    if lost_atoms:
+        lost = set(lost_atoms)
+        for a in lost:
+            ha.append(a)
+            acol[a] = (1.0, 0.78, 0.45)            # оранжево = отцепената неутрална част
+        for b in m.GetBonds():
+            if b.GetBeginAtomIdx() in lost and b.GetEndAtomIdx() in lost:
+                hb.append(b.GetIdx())
+                bcol[b.GetIdx()] = (1.0, 0.78, 0.45)
     for b in (cut_bonds or []):
         hb.append(b)
         bcol[b] = (0.95, 0.35, 0.3)
@@ -965,3 +974,197 @@ def pubchem_ms_spectra(cid, timeout=25):
             seen.add(k)
             uniq.append(r)
     return uniq
+
+
+# ==========================================================
+# ИНТЕРАКТИВНО РЯЗАНЕ (данни за компонента bond_cutter)
+# ==========================================================
+def cutter_payload(mol, width=760, height=480):
+    """SVG на молекулата (RDKit) + пикселни координати на всяка връзка, за да може
+    компонентът да разпознава кои връзки „пресича“ мишката."""
+    from rdkit.Chem import rdDepictor
+    m = Chem.Mol(mol)
+    rdDepictor.SetPreferCoordGen(True)
+    rdDepictor.Compute2DCoords(m)
+    d = rdMolDraw2D.MolDraw2DSVG(width, height)
+    o = d.drawOptions()
+    o.clearBackground = True
+    o.bondLineWidth = 2
+    rdMolDraw2D.PrepareAndDrawMolecule(d, m)
+    d.FinishDrawing()
+    svg = d.GetDrawingText()
+    bonds = []
+    for b in m.GetBonds():
+        p1 = d.GetDrawCoords(b.GetBeginAtomIdx())
+        p2 = d.GetDrawCoords(b.GetEndAtomIdx())
+        a1, a2 = b.GetBeginAtom(), b.GetEndAtom()
+        bonds.append({"idx": b.GetIdx(), "x1": round(p1.x, 1), "y1": round(p1.y, 1),
+                      "x2": round(p2.x, 1), "y2": round(p2.y, 1),
+                      "label": f"{a1.GetSymbol()}{a1.GetIdx()}–{a2.GetSymbol()}{a2.GetIdx()} "
+                               f"({bond_kind(b)})"})
+    return svg, bonds
+
+
+def bond_kind(b):
+    if b.GetIsAromatic():
+        return "ароматна"
+    return {1.0: "единична", 2.0: "двойна", 3.0: "тройна"}.get(b.GetBondTypeAsDouble(), "")
+
+
+def bond_warnings(mol, bond_ids):
+    """Химически съмнителни разкъсвания (връзките могат да се режат свободно, но
+    програмата казва кога това е необичайно)."""
+    out = []
+    ri = mol.GetRingInfo()
+    for bi in bond_ids:
+        b = mol.GetBondWithIdx(bi)
+        a1, a2 = b.GetBeginAtom(), b.GetEndAtom()
+        tag = f"връзка {bi} ({a1.GetSymbol()}{a1.GetIdx()}–{a2.GetSymbol()}{a2.GetIdx()})"
+        if b.GetBondTypeAsDouble() >= 2 and not b.GetIsAromatic():
+            out.append(f"{tag} е {bond_kind(b)} — двойни/тройни връзки рядко се разкъсват "
+                       f"директно при CID (при RDA се разкъсват съседните единични).")
+        elif b.GetIsAromatic():
+            rings = [r for r in ri.AtomRings() if a1.GetIdx() in r and a2.GetIdx() in r]
+            if rings and all(all(mol.GetAtomWithIdx(x).GetSymbol() == "C" for x in r) for r in rings):
+                out.append(f"{tag} е в бензенов пръстен — ароматните пръстени почти не се "
+                           f"разкъсват при ниска/средна енергия на сблъсък.")
+    return out
+
+
+def _ee(counts):
+    r = rdbe(counts)
+    return abs(r - round(r)) > 0.25
+
+
+def ion_outcomes(piece, prec_ion, polarity, h_range=(-5, 3)):
+    """Химически коректните продукти, когато този фрагмент носи заряда.
+
+    Хетеролитично разкъсване (основният път при ESI-CID): четноелектронен (EE) йон +
+    неутрална молекула със затворена обвивка (четен брой електрони). Водородът може да
+    се премести към йона или към неутралната част (H-пренос) — затова има няколко
+    варианта. Хомолитичните (радикалови) продукти се връщат отделно (kind="радикал").
+    piece: F, затворен с H на всяка разкъсана връзка."""
+    z = -1 if polarity == "-" else 1
+    base = -1 if z < 0 else 1
+    out = []
+    for dh in range(h_range[0], h_range[1] + 1):
+        ion = dict(piece)
+        ion["H"] = ion.get("H", 0) + dh
+        if ion["H"] < 0:
+            continue
+        neutral = add_counts(prec_ion, ion, -1)
+        if not neutral or any(v < 0 for v in neutral.values()):
+            continue
+        rn = rdbe(neutral)
+        if rn < -0.01:
+            continue
+        ion_ee, neu_ee = _ee(ion), abs(rn - round(rn)) < 0.25
+        if ion_ee and neu_ee:
+            kind = "хетеролитично"
+        elif not ion_ee and not neu_ee:
+            kind = "радикал"            # хомолитично: радикалов йон + неутрален радикал
+        else:
+            continue                    # невъзможна комбинация на електроните
+        if z < 0:
+            why = ("H остава при неутралната част (тя затваря двойна връзка/пръстен)"
+                   if dh == base else "H преминава към неутралната молекула" if dh < base
+                   else "йонът задържа допълнителен H")
+        else:
+            why = ("протонът остава при йона (неутралната част затваря двойна връзка)"
+                   if dh == base else "карбокатион — неутралната молекула взема H" if dh < base
+                   else "йонът задържа допълнителен H")
+        out.append({"dh": dh, "ion": ion, "neutral": neutral, "mz": mass_of(ion) - z * E,
+                    "kind": kind, "why": why if kind != "радикал" else
+                    "хомолитично разкъсване — радикалов йон + неутрален радикал",
+                    "neutral_name": loss_name(neutral)})
+    het = sorted([o for o in out if o["kind"] == "хетеролитично"], key=lambda o: abs(o["dh"] - base))
+    rad = sorted([o for o in out if o["kind"] == "радикал"], key=lambda o: abs(o["dh"] - base))
+    return het[:3], rad[:2]
+
+
+def charge_site_score(mol, atoms, polarity):
+    """Колко вероятно е този фрагмент да задържи заряда (евристика):
+    негативен режим — кисели групи (COOH > фенолен OH > алкохолен OH) и спрежение;
+    позитивен — базични места (N > C=O > етерен O) и спрежение."""
+    s = 0.0
+    for i in atoms:
+        a = mol.GetAtomWithIdx(i)
+        sym = a.GetSymbol()
+        if polarity == "-":
+            if sym == "O" and a.GetTotalNumHs() > 0:
+                nb = a.GetNeighbors()
+                if any(n.GetSymbol() == "C" and any(bb.GetBondTypeAsDouble() == 2 and
+                       bb.GetOtherAtom(n).GetSymbol() == "O" for bb in n.GetBonds()) for n in nb):
+                    s += 3.0
+                elif any(n.GetIsAromatic() for n in nb):
+                    s += 2.0
+                else:
+                    s += 0.4
+        else:
+            if sym == "N":
+                s += 3.0
+            elif sym == "O":
+                if any(bb.GetBondTypeAsDouble() == 2 for bb in a.GetBonds()):
+                    s += 1.2
+                elif a.GetIsAromatic() or any(n.GetIsAromatic() for n in a.GetNeighbors()):
+                    s += 0.6
+        if a.GetIsAromatic():
+            s += 0.15
+    return s
+
+
+# ==========================================================
+# ОТ НЕУТРАЛНИТЕ ЗАГУБИ КЪМ ФРАГМЕНТИТЕ
+# ==========================================================
+def complement_pieces(mol, frag):
+    """Отцепената неутрална част (може да е повече от едно парче)."""
+    keep = set(frag["atoms"])
+    rest = [i for i in range(mol.GetNumAtoms()) if i not in keep]
+    if not rest:
+        return []
+    cs = set(frag["cuts"])
+    edges = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in mol.GetBonds()
+             if b.GetIdx() not in cs and b.GetBeginAtomIdx() in rest and b.GetEndAtomIdx() in rest]
+    idx = {a: k for k, a in enumerate(rest)}
+    comps = _components(len(rest), [(idx[a], idx[b]) for a, b in edges])
+    out = []
+    for c in comps:
+        atoms = frozenset(rest[k] for k in c)
+        cuts = tuple(bi for bi in frag["cuts"]
+                     if mol.GetBondWithIdx(bi).GetBeginAtomIdx() in atoms
+                     or mol.GetBondWithIdx(bi).GetEndAtomIdx() in atoms)
+        out.append({"atoms": atoms, "cuts": cuts, "counts": piece_counts(mol, atoms, cuts)})
+    return out
+
+
+def explain_losses(mol, frags, prec_ion, loss_df, polarity, h_range=(-5, 3)):
+    """За всеки пик от таблицата със загубите: кои фрагменти на структурата дават точно
+    тази формула на йона (а оттам и тази неутрална загуба). Четноелектронните
+    обяснения (хетеролитично разкъсване) са първи; после по-малко разкъсани връзки."""
+    index = {}
+    for fi, f in enumerate(frags):
+        for dh in range(h_range[0], h_range[1] + 1):
+            ion = dict(f["counts"])
+            ion["H"] = ion.get("H", 0) + dh
+            if ion["H"] < 0:
+                continue
+            index.setdefault(fmt_formula(ion), []).append((fi, dh, _ee(ion)))
+    res = {}
+    for _, r in loss_df.iterrows():
+        f_ion = r.get("Формула на йона")
+        if not f_ion or f_ion == "—":
+            continue
+        cands = []
+        for fi, dh, ee in index.get(f_ion, []):
+            f = frags[fi]
+            ionc = parse_formula(f_ion)
+            neu = add_counts(prec_ion, ionc, -1)
+            rn = rdbe(neu) if neu else 0
+            neu_ee = abs(rn - round(rn)) < 0.25
+            if ee != neu_ee:
+                continue
+            cands.append({"frag": fi, "dh": dh, "ee": ee, "cuts": len(f["cuts"]),
+                          "rda": f.get("rda"), "lost_atoms": len(mol.GetAtoms()) - len(f["atoms"])})
+        cands.sort(key=lambda c: (not c["ee"], c["cuts"], not c["rda"]))
+        res[float(r["m/z (експ.)"])] = cands[:12]
+    return res

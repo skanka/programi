@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="bg" translate="no">
+<head>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; font-family: "Source Sans Pro", "Segoe UI", Arial, sans-serif; user-select: none; }
+  #bar { display: flex; gap: 10px; align-items: center; margin: 2px 0 6px 0; font-size: 13.5px; color: #334; flex-wrap: wrap; }
+  #bar .hint { flex: 1; min-width: 260px; }
+  button { border: 1px solid #c9d3e3; background: #f5f8fd; border-radius: 6px; padding: 4px 12px;
+           cursor: pointer; font-size: 13px; color: #1c4fa1; }
+  button:hover { background: #e7eefb; }
+  #mode button.on { background: #1c4fa1; color: #fff; border-color: #1c4fa1; }
+  #wrap { position: relative; display: inline-block; border: 1px solid #dde3ee; border-radius: 10px;
+          background: #fff; cursor: crosshair; touch-action: none; }
+  #ov { position: absolute; left: 0; top: 0; }
+  .hit { stroke: transparent; stroke-width: 18; stroke-linecap: round; cursor: pointer; }
+  .hit:hover { stroke: rgba(28, 79, 161, .22); }
+  .hit.cut { stroke: rgba(230, 57, 70, .55); }
+  .scis { font-size: 15px; pointer-events: none; }
+  #trail { fill: none; stroke: #e63946; stroke-width: 2; stroke-dasharray: 5 4; pointer-events: none; }
+  #count { font-weight: 600; color: #c1121f; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <span class="hint">✂️ <b>Влачи мишката през връзките</b>, за да ги разкъсаш (като с нож) ·
+    клик върху връзка = разкъсване / възстановяване</span>
+  <span id="count"></span>
+  <button id="clr" title="Възстанови всички връзки">↺ Изчисти</button>
+</div>
+<div id="wrap"><div id="mol"></div><svg id="ov" xmlns="http://www.w3.org/2000/svg"></svg></div>
+<script>
+// --- протокол на Streamlit компонентите (без външни библиотеки) ---
+function post(type, data) {
+  window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data || {}), "*");
+}
+function sendValue() {
+  post("streamlit:setComponentValue",
+       { value: { cuts: Array.from(cuts).sort(function (a, b) { return a - b; }), t: Date.now(),
+                  sig: sig },
+         dataType: "json" });
+}
+function setHeight() { post("streamlit:setFrameHeight", { height: document.body.scrollHeight + 6 }); }
+
+var bonds = [], cuts = new Set(), sig = null, W = 600, H = 400;
+var ov = document.getElementById("ov"), mol = document.getElementById("mol");
+var NS = "http://www.w3.org/2000/svg";
+
+function el(name, attrs) {
+  var e = document.createElementNS(NS, name);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  return e;
+}
+function draw() {
+  while (ov.firstChild) ov.removeChild(ov.firstChild);
+  bonds.forEach(function (b) {
+    var ln = el("line", { x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2,
+                          class: "hit" + (cuts.has(b.idx) ? " cut" : "") });
+    ln.dataset.idx = b.idx;
+    var t = el("title", {}); t.textContent = b.label; ln.appendChild(t);
+    ov.appendChild(ln);
+    if (cuts.has(b.idx)) {
+      var s = el("text", { x: (b.x1 + b.x2) / 2 - 8, y: (b.y1 + b.y2) / 2 + 5, class: "scis" });
+      s.textContent = "✂"; ov.appendChild(s);
+    }
+  });
+  var tr = el("polyline", { id: "trail", points: "" }); ov.appendChild(tr);
+  document.getElementById("count").textContent =
+    cuts.size ? ("разкъсани връзки: " + cuts.size) : "";
+}
+function toggle(idx) { if (cuts.has(idx)) cuts.delete(idx); else cuts.add(idx); }
+
+// пресичане на отсечки (p1,p2) и (p3,p4)
+function cross(p1, p2, p3, p4) {
+  function o(a, b, c) { return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x); }
+  var d1 = o(p3, p4, p1), d2 = o(p3, p4, p2), d3 = o(p1, p2, p3), d4 = o(p1, p2, p4);
+  return ((d1 > 0) !== (d2 > 0)) && ((d3 > 0) !== (d4 > 0));
+}
+function pt(ev) { var r = ov.getBoundingClientRect(); return { x: ev.clientX - r.left, y: ev.clientY - r.top }; }
+
+var drag = null;
+ov.addEventListener("pointerdown", function (ev) {
+  ov.setPointerCapture(ev.pointerId);
+  drag = { pts: [pt(ev)], touched: new Set(), moved: false, target: ev.target };
+});
+ov.addEventListener("pointermove", function (ev) {
+  if (!drag) return;
+  var p = pt(ev), last = drag.pts[drag.pts.length - 1];
+  if (Math.hypot(p.x - last.x, p.y - last.y) < 3) return;
+  drag.moved = true;
+  drag.pts.push(p);
+  bonds.forEach(function (b) {
+    if (!drag.touched.has(b.idx) &&
+        cross(last, p, { x: b.x1, y: b.y1 }, { x: b.x2, y: b.y2 })) {
+      drag.touched.add(b.idx);
+      toggle(b.idx);
+    }
+  });
+  draw();
+  document.getElementById("trail").setAttribute("points",
+    drag.pts.map(function (q) { return q.x + "," + q.y; }).join(" "));
+});
+ov.addEventListener("pointerup", function (ev) {
+  if (!drag) return;
+  if (!drag.moved && drag.target && drag.target.dataset && drag.target.dataset.idx !== undefined) {
+    toggle(parseInt(drag.target.dataset.idx, 10));
+  }
+  var changed = drag.moved ? drag.touched.size > 0 : true;
+  drag = null;
+  draw();
+  if (changed) sendValue();
+});
+document.getElementById("clr").addEventListener("click", function () {
+  cuts = new Set(); draw(); sendValue();
+});
+
+window.addEventListener("message", function (ev) {
+  var d = ev.data;
+  if (!d || d.type !== "streamlit:render") return;
+  var a = d.args || {};
+  if (a.sig !== sig) {                // нова структура или изрично нулиране от Python
+    sig = a.sig;
+    W = a.width; H = a.height;
+    mol.innerHTML = a.svg;
+    ov.setAttribute("width", W); ov.setAttribute("height", H);
+    ov.setAttribute("viewBox", "0 0 " + W + " " + H);
+    bonds = a.bonds || [];
+    cuts = new Set(a.cut || []);
+    draw();
+  }
+  setHeight();
+});
+post("streamlit:componentReady", { apiVersion: 1 });
+window.addEventListener("load", setHeight);
+</script>
+</body>
+</html>
