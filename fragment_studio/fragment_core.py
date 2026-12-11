@@ -598,6 +598,14 @@ def cut_bonds(mol, bond_ids):
     return out
 
 
+def _explicit_valence(atom):
+    """Експлицитна валентност — с новия API на RDKit (старият пълни лога с предупреждения)."""
+    try:
+        return atom.GetValence(Chem.ValenceType.EXPLICIT)
+    except Exception:
+        return atom.GetExplicitValence()
+
+
 def fragment_smiles(mol, frag):
     """SMILES на фрагмента F (затворен с H на всяка разкъсана връзка).
 
@@ -648,7 +656,7 @@ def fragment_smiles(mol, frag):
         for a in m.GetAtoms():
             try:
                 default = Chem.GetPeriodicTable().GetDefaultValence(a.GetAtomicNum())
-                v = a.GetExplicitValence() + a.GetNumExplicitHs()
+                v = _explicit_valence(a)          # вече включва фиксираните H
                 if default > 0 and v < default and not a.GetIsAromatic():
                     a.SetNumRadicalElectrons(default - v)
             except Exception:

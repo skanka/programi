@@ -856,7 +856,8 @@ with T5:
         st.caption("Експерименталните m/z и етикетите се редактират направо в таблицата; "
                    "грешката се преизчислява. Ред се трие с отметката отляво и Delete.")
         ed = st.data_editor(
-            df.sort_values("m/z теор.", ascending=False), hide_index=True, num_rows="dynamic",
+            df.sort_values("m/z теор.", ascending=False).reset_index(drop=True), hide_index=True,
+            num_rows="dynamic",
             **WIDE, key=f"fs_table_editor_{st.session_state['_fs_tver']}",
             disabled=["Формула на йона", "Заряд", "m/z теор.", "Грешка (ppm)",
                       "Загуба от прекурсора"],

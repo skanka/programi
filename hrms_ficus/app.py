@@ -110,7 +110,8 @@ _PERSIST_PREFIXES = ("lc_", "keep_", "precursor_pick_", "precursor_manual_", "pe
                      "min_frag_mass", "db_browse_q", "lib_up_mode", "save_project_choice",
                      "save_note", "spec_lib_mirror")
 for _k in list(st.session_state.keys()):
-    if isinstance(_k, str) and _k.startswith(_PERSIST_PREFIXES) and _k not in _NO_PERSIST:
+    if (isinstance(_k, str) and _k.startswith(_PERSIST_PREFIXES) and _k not in _NO_PERSIST
+            and not _k.startswith("lc_upload")):
         try:
             st.session_state[_k] = st.session_state[_k]
         except Exception:
@@ -1203,9 +1204,9 @@ if PAGE == "lcms":
                "ако няма MS/MS) и го идентифицира спрямо базата.")
 
     if IS_CLOUD:
-        st.info("☁️ Облачна версия: няма достъп до папките на компютъра ти — качи .mzML файлове "
-                "(Thermo .raw се чете директно само в локалната версия, start.bat). Големи "
-                "файлове е по-добре да се анализират локално, заради ограничената памет в облака.")
+        st.info("☁️ Облачна версия: няма достъп до папките на компютъра ти — качи файловете "
+                "(.raw или .mzML). Големи файлове (> ~300 MB) е по-добре да се анализират в "
+                "локалната версия (start.bat), заради ограничената памет в облака.")
     lc_src = st.radio("Откъде:", ["📁 Папка на компютъра", "⬆️ Качи файл"],
                       horizontal=True, key="lc_src", index=1 if IS_CLOUD else 0)
     lc_files = []
@@ -1225,21 +1226,31 @@ if PAGE == "lcms":
                 if not lc_files:
                     st.warning("В папката няма .raw / .mzML / .mzXML файлове.")
     else:
+        if IS_CLOUD:
+            st.caption("☁️ Облакът има около 1 GB памет. Файлове над ~300 MB могат да я надхвърлят — "
+                       "тогава приложението се рестартира („Oh no. Error running app“). За големи "
+                       "файлове използвай локалната версия (start.bat).")
+        # Ключът се сменя след запис на диска: така полето се изпразва и Streamlit
+        # освобождава паметта, заета от качения файл (иначе той остава в RAM).
         ups = st.file_uploader("Качи .raw / .mzML / .mzXML (един или няколко)",
                                type=["raw", "mzml", "mzxml"], accept_multiple_files=True,
-                               key="lc_upload")
+                               key=f"lc_upload_{st.session_state.get('_lc_up_ver', 0)}")
         up_dir = os.path.join(lcms.DEFAULT_CACHE_DIR, "uploads")
         # Качените файлове се помнят за цялата сесия — полето за качване се изпразва при
         # смяна на раздела, но файловете остават заредени.
         _remembered = st.session_state.setdefault("_lc_uploaded", [])
-        for u in ups or []:
-            os.makedirs(up_dir, exist_ok=True)
-            dst = os.path.join(up_dir, os.path.basename(u.name))
-            if not os.path.exists(dst) or os.path.getsize(dst) != u.size:
-                with open(dst, "wb") as fh:
-                    fh.write(u.getbuffer())
-            if dst not in _remembered:
-                _remembered.append(dst)
+        if ups:
+            for u in ups:
+                os.makedirs(up_dir, exist_ok=True)
+                dst = os.path.join(up_dir, os.path.basename(u.name))
+                if not os.path.exists(dst) or os.path.getsize(dst) != u.size:
+                    with open(dst, "wb") as fh:
+                        fh.write(u.getbuffer())
+                if dst not in _remembered:
+                    _remembered.append(dst)
+            del ups
+            st.session_state["_lc_up_ver"] = st.session_state.get("_lc_up_ver", 0) + 1
+            st.rerun()
         lc_files = [p for p in _remembered if os.path.exists(p)]
         if lc_files:
             _r1, _r2 = st.columns([5, 1])
@@ -1320,10 +1331,11 @@ if PAGE == "lcms":
             ok_thermo, msg_thermo = lcms.thermo_reader_status()
             if lc_path.lower().endswith(".raw") and not ok_thermo:
                 if IS_CLOUD:
-                    st.info("☁️ В облачната версия Thermo .raw не може да се чете директно (няма "
-                            ".NET среда). Качи .mzML — конвертирай .raw с ProteoWizard msconvert "
-                            "(Peak Picking: vendor) — или използвай локалната версия "
-                            "(hrms_ficus/start.bat), която чете .raw директно.")
+                    st.info("☁️ В облака четецът за .raw се инсталира при обновяване на "
+                            "приложението (пакетите `fisher-py` от requirements.txt и "
+                            "`mono-complete` от packages.txt). Ако току-що е обновено, изчакай "
+                            "да приключи инсталацията и презареди (Reboot app от менюто ⋮). "
+                            "Междувременно: качи .mzML (конвертиран с ProteoWizard msconvert).")
                 else:
                     st.info("За директно четене на Thermo .raw е нужен пакетът `fisher-py`. "
                             "Инсталирай го с бутона (веднъж), после спри програмата и я пусни "

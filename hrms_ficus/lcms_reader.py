@@ -359,7 +359,7 @@ def thermo_reader_status(force=False):
             _THERMO_STATUS = (True, "Thermo RawFileReader (fisher_py) е наличен.")
         else:
             err = (r.stderr or r.stdout).strip().splitlines()
-            hint = ("липсва .NET среда (на Linux — Mono)"
+            hint = ("липсва .NET среда — на Linux е нужен пакетът mono-complete"
                     if os.name != "nt" else "проблем с .NET Framework / pythonnet")
             _THERMO_STATUS = (False, f"fisher-py е инсталиран, но не може да зареди Thermo "
                                      f"библиотеката ({hint}). {err[-1] if err else ''}")
