@@ -28,6 +28,14 @@ for _p in (APP_DIR, HRMS_DIR):
         sys.path.insert(0, _p)
 
 import fragment_core as F   # noqa: E402
+try:
+    import handoff                    # от HRMS анализатора (предаване на спектъра)
+except Exception:
+    handoff = None
+try:
+    import reference_library as reflib   # спектрално сходство + референтната библиотека
+except Exception:
+    reflib = None
 
 try:
     from streamlit_ketcher import st_ketcher
@@ -94,6 +102,38 @@ for _k in list(st.session_state.keys()):
             pass
 
 
+def hrms_spectrum():
+    """Спектърът, отворен в HRMS анализатора: от същата сесия или от файла за предаване
+    (когато HRMS е в друг раздел на браузъра или пуснат като отделна програма)."""
+    hr = st.session_state.get("active_spectrum")
+    if hr:
+        return {"label": hr["label"], "source": hr.get("source", ""),
+                "precursor": hr.get("precursor"), "rt": hr.get("rt"),
+                "df": hr["df"][["m/z", "Rel. Abundance"]].astype(float).copy(),
+                "where": "същата сесия"}
+    if handoff is not None:
+        sp = (handoff.load() or {}).get("spectrum")
+        if sp and sp.get("peaks"):
+            return {"label": sp["label"], "source": sp.get("source", ""),
+                    "precursor": sp.get("precursor"), "rt": sp.get("rt"),
+                    "df": pd.DataFrame(sp["peaks"], columns=["m/z", "Rel. Abundance"]),
+                    "where": f"записан от HRMS в {sp.get('saved', '')}"}
+    return None
+
+
+def hrms_candidate():
+    df = st.session_state.get("last_id_df")
+    if isinstance(df, pd.DataFrame) and not df.empty:
+        return {"name": str(df.iloc[0]["Съединение"]), "formula": str(df.iloc[0]["Формула"]),
+                "where": "същата сесия"}
+    if handoff is not None:
+        c = (handoff.load() or {}).get("candidate")
+        if c:
+            return {"name": c["name"], "formula": c["formula"],
+                    "where": f"записан от HRMS в {c.get('saved', '')}"}
+    return None
+
+
 def set_structure(smiles, name="", bump=True):
     m = F.mol_from_smiles(smiles)
     if m is None:
@@ -114,6 +154,7 @@ def set_spectrum(df, label, prec_hint=None):
     st.session_state["_fs_prec_hint"] = prec_hint
     st.session_state["_fs_auto"] = None
     st.session_state["_fs_pver"] += 1
+    st.session_state["_fs_spec_note"] = ""
     st.session_state.pop("fsw_prec_exp", None)
 
 
@@ -208,8 +249,9 @@ m3.metric("Прекурсор (експ.)", f"{_pexp:.4f}" if _pexp else "—",
 m4.metric("Пикове", len(PEAKS) if PEAKS is not None else "—")
 m5.metric("В таблицата", len(st.session_state["_fs_table"]))
 
-T1, T2, T3, T4, T5 = st.tabs(["✏️ 1 · Структура", "📈 2 · Спектър", "➖ 3 · Неутрални загуби",
-                              "✂️ 4 · Фрагментиране", "📋 5 · Таблица и схема"])
+T1, T2, TP, T3, T4, T5 = st.tabs(["✏️ 1 · Структура", "📈 2 · Спектър", "🌐 3 · PubChem спектри",
+                                  "➖ 4 · Неутрални загуби", "✂️ 5 · Фрагментиране",
+                                  "📋 6 · Таблица и схема"])
 
 # ================================================================== 1. СТРУКТУРА
 with T1:
@@ -256,21 +298,21 @@ with T1:
             elif set_structure(F.Chem.MolToSmiles(mm), os.path.splitext(molf.name)[0]):
                 st.rerun()
 
-    # --- от HRMS анализатора (същата сесия на портала) ---
-    hr_df = st.session_state.get("last_id_df")
-    if isinstance(hr_df, pd.DataFrame) and not hr_df.empty:
-        top = hr_df.iloc[0]
+    # --- от HRMS анализатора (същата сесия или файлът за предаване) ---
+    _cand = hrms_candidate()
+    if _cand:
         h1, h2 = st.columns([4, 1.4])
-        h1.info(f"📥 HRMS анализаторът предлага: **{top['Съединение']}** ({top['Формула']})")
+        h1.info(f"📥 HRMS анализаторът предлага: **{_cand['name']}** ({_cand['formula']}) · "
+                f"{_cand['where']}")
         if h2.button("Вземи структурата (PubChem)", key="fsb_hr_pc", **WIDE):
             try:
                 with st.spinner("PubChem…"):
-                    res = F.pubchem_lookup(str(top["Съединение"]))
+                    res = F.pubchem_lookup(_cand["name"])
                 if res:
-                    if res["formula"] and res["formula"] != top["Формула"]:
+                    if res["formula"] and res["formula"] != _cand["formula"]:
                         st.warning(f"PubChem върна {res['formula']}, а кандидатът е "
-                                   f"{top['Формула']} — провери структурата.")
-                    set_structure(res["smiles"], str(top["Съединение"]))
+                                   f"{_cand['formula']} — провери структурата.")
+                    set_structure(res["smiles"], _cand["name"])
                     st.rerun()
                 else:
                     st.warning("PubChem не намери това име — начертай структурата.")
@@ -316,8 +358,9 @@ with T2:
     src = st.radio("Източник:", ["📄 Файл (TXT / CSV / mzML)", "📋 Постави списък",
                                  "📥 От HRMS анализатора"], horizontal=True, key="fsw_src")
     if src.startswith("📄"):
-        up = st.file_uploader("Спектър: m/z + интензитет (TXT/CSV), или .mzML с MS/MS сканове",
-                              type=["txt", "csv", "tsv", "mzml"], key="fsu_spec")
+        up = st.file_uploader("Спектър: TXT/CSV (m/z + интензитет), таблица/Excel, изнесени от "
+                              "HRMS анализатора (напр. картата на загубите), или .mzML",
+                              type=["txt", "csv", "tsv", "xlsx", "mzml"], key="fsu_spec")
         if up is not None and up.name.lower().endswith(".mzml"):
             try:
                 import lcms_reader as L
@@ -346,11 +389,13 @@ with T2:
             except Exception as e:
                 st.error(f"mzML не може да бъде прочетен: {e}")
         elif up is not None and st.button("Зареди спектъра", key="fsb_spec"):
-            df = F.read_peak_file(up.getvalue(), up.name)
+            df, hint, note = F.read_peak_file(up.getvalue(), up.name)
             if df is None:
-                st.error("Не са разчетени пикове — нужни са две колони: m/z и интензитет.")
+                st.error("Не са разчетени пикове — нужна е колона с m/z (и по желание "
+                         "интензитет).")
             else:
-                set_spectrum(df, up.name)
+                set_spectrum(df, up.name, hint)
+                st.session_state["_fs_spec_note"] = note
                 st.rerun()
     elif src.startswith("📋"):
         txt = st.text_area("По един пик на ред: m/z интензитет (или само m/z)", height=180,
@@ -363,21 +408,26 @@ with T2:
                 set_spectrum(df, "поставен списък")
                 st.rerun()
     else:
-        hr = st.session_state.get("active_spectrum")
+        hr = hrms_spectrum()
         if not hr:
-            st.info("В HRMS анализатора няма отворен спектър. Там отвори пик от LC-MS "
-                    "таблицата („🔬 Отвори в пълния анализ“) или качи спектър, после се върни.")
+            st.info("Не е намерен спектър от HRMS анализатора. Там отвори пик от LC-MS "
+                    "таблицата („🔬 Отвори в пълния анализ“) или качи спектър в „🔬 Спектър и "
+                    "идентификация“ — после натисни „🔄 Провери пак“. Работи и когато HRMS е "
+                    "в друг раздел на браузъра или пуснат отделно на същия компютър.")
+            st.button("🔄 Провери пак", key="fsb_hr_refresh")
         else:
-            st.caption(f"Отворен в HRMS: **{hr['label']}** · {hr.get('source', '')}")
+            st.success(f"HRMS спектър: **{hr['label']}** · {hr['source']} · {len(hr['df'])} пика "
+                       f"· {hr['where']}")
             if st.button("📥 Вземи този спектър", key="fsb_hr_spec"):
-                set_spectrum(hr["df"][["m/z", "Rel. Abundance"]].astype(float).copy(),
-                             f"HRMS: {hr['label']}", hr.get("precursor"))
+                set_spectrum(hr["df"], f"HRMS: {hr['label']}", hr.get("precursor"))
                 st.rerun()
 
     PEAKS = st.session_state["_fs_peaks"]
     if PEAKS is not None:
         st.divider()
         st.markdown(f"**Спектър:** {st.session_state['_fs_spec_label']} · {len(PEAKS)} пика")
+        if st.session_state.get("_fs_spec_note"):
+            st.caption("ℹ️ " + st.session_state["_fs_spec_note"])
         # прекурсор: подсказка от източника -> най-близкия пик до теоретичния -> базовия
         hint = st.session_state["_fs_prec_hint"]
         if hint is None and PREC_MZ:
@@ -435,7 +485,115 @@ with T2:
 
 PREC_EXP = st.session_state.get("fsw_prec_exp") or PREC_MZ
 
-# ================================================================== 3. ЗАГУБИ
+# ================================================================== 3. PUBCHEM СПЕКТРИ
+with TP:
+    st.caption("PubChem събира експериментални MS/MS спектри от MassBank, MoNA, GNPS, HMDB и др. "
+               "(обикновено петте най-интензивни йона + прекурсор, адукт, енергия). Тук те се "
+               "сравняват с твоя спектър — спектрално сходство (cosine) и огледална графика. "
+               "Нужен е интернет.")
+    q1, q2, q3 = st.columns([3, 2, 1.3])
+    pc_q = q1.text_input("Съединение (празно = текущата структура)", key="fsw_pcs_name",
+                         placeholder=st.session_state["_fs_name"] or "напр. rutin")
+    same_pol = q2.checkbox(f"Само полярност {POL}", value=True, key="fsw_pcs_pol")
+    if q3.button("🌐 Търси в PubChem", key="fsb_pcs", type="primary", **WIDE,
+                 disabled=not (pc_q or st.session_state["_fs_smiles"])):
+        try:
+            with st.spinner("PubChem…"):
+                cid = F.pubchem_cid(smiles=None if pc_q else st.session_state["_fs_smiles"],
+                                    name=pc_q or st.session_state["_fs_name"] or None)
+                recs = F.pubchem_ms_spectra(cid) if cid else []
+            st.session_state["_fs_pc"] = {"cid": cid, "recs": recs,
+                                          "query": pc_q or st.session_state["_fs_name"] or
+                                          (INFO["formula"] if INFO else "")}
+        except Exception as e:
+            st.error(str(e))
+    pcr = st.session_state.get("_fs_pc")
+    if pcr:
+        if not pcr["cid"]:
+            st.warning("Съединението не е намерено в PubChem.")
+        else:
+            st.markdown(f"PubChem **CID {pcr['cid']}** · "
+                        f"[отвори страницата](https://pubchem.ncbi.nlm.nih.gov/compound/"
+                        f"{pcr['cid']}#section=Mass-Spectrometry)")
+            recs = [r for r in pcr["recs"] if not same_pol or not r["polarity"] or r["polarity"] == POL]
+            if not recs:
+                st.info("PubChem няма MS/MS спектри за това съединение"
+                        + (" при тази полярност." if pcr["recs"] else "."))
+            else:
+                PEAKS_ = st.session_state["_fs_peaks"]
+                prec_ref = PREC_EXP or PREC_MZ
+                rows, hits = [], []
+                for r in recs:
+                    sim = None
+                    if PEAKS_ is not None and reflib is not None:
+                        sim = reflib.spectral_similarity(
+                            PEAKS_["m/z"].tolist(), PEAKS_["Rel. Abundance"].tolist(),
+                            r["peaks"], r["precursor"] or prec_ref or 1e9, TOL)
+                    hits.append(sim)
+                    rows.append({
+                        "Източник": r["source"], "ID": r["id"], "Тип": r["heading"],
+                        "Адукт": r["adduct"] or "—", "Йонизация": r["polarity"] or "?",
+                        "Прекурсор": r["precursor"],
+                        "Δ прекурсор (ppm)": round(F.ppm(r["precursor"], prec_ref), 1)
+                        if (r["precursor"] and prec_ref) else None,
+                        "Енергия": r["energy"] or "—", "Инструмент": r["instrument"][:30] or "—",
+                        "Пикове": len(r["peaks"]),
+                        "Cosine": sim["cosine"] if sim else None,
+                        "Съвпаднали": f"{sim['n_matched']}/{sim['n_ref']}" if sim else "—"})
+                tbl_pc = pd.DataFrame(rows)
+                order = tbl_pc.sort_values("Cosine", ascending=False, na_position="last").index
+                tbl_pc = tbl_pc.loc[order].reset_index(drop=True)
+                recs = [recs[i] for i in order]
+                hits = [hits[i] for i in order]
+                if PEAKS_ is None:
+                    st.info("Зареди спектър (таб 2), за да се изчисли сходството.")
+                elif hits and hits[0]:
+                    b = hits[0]
+                    msg = (f"Най-добро съвпадение: **{recs[0]['source']}** · cosine "
+                           f"**{b['cosine']:.2f}** · {b['n_matched']}/{b['n_ref']} пика")
+                    (st.success if b["cosine"] >= 0.7 else st.warning)(msg)
+                st.dataframe(tbl_pc, hide_index=True, **WIDE,
+                             height=min(420, 38 + 35 * len(tbl_pc)))
+                opts = [f"{i + 1}. {r['source']} {r['id']} · {r['adduct'] or r['polarity']} · "
+                        f"{len(r['peaks'])} пика" for i, r in enumerate(recs)]
+                pick = opts.index(safe_select("Спектър за огледалната графика:", opts, "fsw_pcs_pick"))
+                rec, sim = recs[pick], hits[pick]
+                if PEAKS_ is not None and sim is not None and reflib is not None:
+                    hit = {"entry": {"name": f"{rec['source']} {rec['id']}".strip(),
+                                     "fragments": rec["peaks"]}, **sim}
+                    fig = reflib.mirror_figure(PEAKS_["m/z"].tolist(),
+                                               PEAKS_["Rel. Abundance"].tolist(), hit,
+                                               title=f"Твоят спектър (горе) срещу PubChem / "
+                                                     f"{rec['source']} (долу) · cosine "
+                                                     f"{sim['cosine']:.2f}")
+                    fig.update_layout(template="plotly_white")
+                    st.plotly_chart(fig, **WIDE)
+                st.caption("Референтни пикове: " + "; ".join(f"{m:.4f} ({i:g})" for m, i in rec["peaks"]))
+                l1, l2 = st.columns(2)
+                if rec.get("url"):
+                    l1.link_button("🔗 Оригиналният запис", rec["url"])
+                if reflib is not None and l2.button("💾 Запази като референтен спектър в HRMS "
+                                                    "библиотеката", key="fsb_pcs_save"):
+                    try:
+                        reflib.ensure_template()
+                        try:
+                            cur = pd.read_excel(reflib.LIB_XLSX, sheet_name=0)
+                        except Exception:
+                            cur = pd.DataFrame(columns=reflib.COLUMNS)
+                        add_ = rec["adduct"].replace(" ", "") if rec["adduct"] else ""
+                        new = pd.DataFrame([[
+                            st.session_state["_fs_name"] or pcr["query"] or f"CID {pcr['cid']}",
+                            INFO["formula"] if INFO else "", "", rec["polarity"], add_,
+                            rec["precursor"], None, reflib.fragments_to_text(rec["peaks"]), "не",
+                            f"PubChem CID {pcr['cid']} · {rec['source']} {rec['id']}".strip(),
+                            rec.get("url", "")]], columns=reflib.COLUMNS)
+                        reflib.write_excel_library(pd.concat([reflib._map_columns(cur), new],
+                                                             ignore_index=True))
+                        st.success("Записан в library/reference_library.xlsx на HRMS анализатора.")
+                    except Exception as e:
+                        st.error(f"Не може да се запише: {e}")
+
+# ================================================================== 4. ЗАГУБИ
 with T3:
     PEAKS = st.session_state["_fs_peaks"]
     counts_for_loss = PREC_ION
@@ -686,7 +844,7 @@ with T4:
 with T5:
     tbl = st.session_state["_fs_table"]
     if not tbl:
-        st.info("Таблицата е празна. Добавяй фрагменти от табове 3 и 4 (бутоните ➕).")
+        st.info("Таблицата е празна. Добавяй фрагменти от табове 4 и 5 (бутоните ➕).")
     else:
         df = pd.DataFrame(tbl)
         df["Грешка (ppm)"] = [round(F.ppm(t, e), 2) if (e and t) else None

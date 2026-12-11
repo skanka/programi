@@ -27,6 +27,7 @@ import lcms_reader as lcms
 import reference_library as reflib
 import github_sync
 import polyphenol_db as _pdb
+import handoff
 
 try:
     from streamlit_ketcher import st_ketcher
@@ -1185,6 +1186,7 @@ def _open_in_detail(label, key, mz, it, precursor, source, ms1_pool=None, rt=Non
     """Изпраща спектъра в работно място „Спектър и идентификация“."""
     st.session_state.pop("_text_uid", None)
     st.session_state["_nav_goto"] = PAGE_LABELS[1]
+    st.session_state["_handoff_key"] = None
     st.session_state["active_spectrum"] = {
         "kind": "lcms", "rt": rt,
         "ms1_pool": None if ms1_pool is None else [float(x) for x in ms1_pool],
@@ -1763,6 +1765,9 @@ if PAGE == "spectrum":
             if _bd is not None:
                 st.session_state["_text_blank"] = {"id": _bid, "df": _bd, "name": _bup.name}
     _act = st.session_state.get("active_spectrum")
+    if _act and st.session_state.get("_handoff_key") != tuple(map(str, _act["key"])):
+        handoff.save_spectrum(_act)          # за Фрагментното студио (и в друг раздел)
+        st.session_state["_handoff_key"] = tuple(map(str, _act["key"]))
     if _act:
         spectrum_source, lcms_spec = _act["kind"], _act
         spectrum_label = _act["label"]
@@ -2195,6 +2200,10 @@ if PAGE == "spectrum" and spectrum_source is not None:
                                 f"изотопен пик.")
 
                 st.session_state["last_id_df"] = id_df
+                if isinstance(id_df, pd.DataFrame) and not id_df.empty:
+                    _top = id_df.iloc[0]
+                    handoff.save_candidate(_top["Съединение"], _top["Формула"], precursor_mz,
+                                           _top.get("Адукт", None))
 
             # ---------------- TAB 5 ----------------
             with tabs[4]:

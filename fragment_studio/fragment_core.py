@@ -188,30 +188,72 @@ def read_peak_text(text):
     return df.sort_values("m/z").reset_index(drop=True)
 
 
+_MZ_EXCLUDE = ("теор", "загуба", "δ", "Δ".lower(), "грешка", "error", "loss", "calc", "diff")
+_INT_WORDS = ("интензитет", "abundance", "intensity", "rel.", "height", "int")
+
+
+def peaks_from_table(df):
+    """Пикове от произволна таблица с колони m/z — вкл. изнесените от HRMS анализатора
+    (карта на загубите: „От йон (m/z)“ + „Към фрагмент (m/z)“, разчитане на спектъра,
+    Excel отчет). Връща (DataFrame [m/z, Rel. Abundance], подсказка за прекурсора, бележка)."""
+    cols = [c for c in df.columns if not str(c).lower().startswith("unnamed")]
+    low = {c: str(c).strip().lower() for c in cols}
+    mz_cols = [c for c in cols if ("m/z" in low[c] or low[c] in ("mz", "mass", "m/z (da)"))
+               and not any(w in low[c] for w in _MZ_EXCLUDE)]
+    if not mz_cols:
+        return None, None, ""
+    int_col = next((c for c in cols if any(w == low[c] or w in low[c] for w in _INT_WORDS)
+                    and c not in mz_cols), None)
+    rows = []
+    has_int = int_col is not None and len(mz_cols) == 1
+    for c in mz_cols:
+        vals = pd.to_numeric(df[c], errors="coerce")
+        ints = pd.to_numeric(df[int_col], errors="coerce") if has_int else None
+        for k, v in enumerate(vals):
+            if pd.notna(v) and v > 0:
+                it = float(ints.iloc[k]) if has_int and pd.notna(ints.iloc[k]) else 100.0
+                rows.append((round(float(v), 4), it))
+    if not rows:
+        return None, None, ""
+    d = pd.DataFrame(rows, columns=["m/z", "Rel. Abundance"])
+    d = d.groupby("m/z", as_index=False)["Rel. Abundance"].max()
+    mx = d["Rel. Abundance"].max()
+    if mx > 0:
+        d["Rel. Abundance"] = d["Rel. Abundance"] / mx * 100.0
+    hint = None
+    src_col = next((c for c in mz_cols if "от" in low[c] or "precursor" in low[c]
+                    or "прекурсор" in low[c] or "from" in low[c]), None)
+    if src_col is not None:
+        hint = float(pd.to_numeric(df[src_col], errors="coerce").max())
+    note = "" if has_int else ("В таблицата няма интензитети — всички пикове са показани с "
+                               "еднаква височина (100 %).")
+    return d.sort_values("m/z").reset_index(drop=True), hint, note
+
+
 def read_peak_file(data, name=""):
-    if isinstance(data, bytes):
-        text = data.decode("utf-8", errors="ignore")
-    else:
-        text = str(data)
-    if name.lower().endswith((".csv", ".tsv", ".txt")) or True:
-        # опит с pandas за файлове със заглавен ред и именувани колони
+    """Връща (DataFrame, подсказка за прекурсора, бележка). Приема TXT/CSV/TSV (със или
+    без заглавен ред) и XLSX — вкл. таблиците, изнасяни от HRMS анализатора."""
+    if name.lower().endswith((".xlsx", ".xls")):
         try:
-            df = pd.read_csv(io.StringIO(text), sep=None, engine="python")
-            cols = {str(c).strip().lower(): c for c in df.columns}
-            mzc = next((cols[k] for k in ("m/z", "mz", "mass", "m/z (da)") if k in cols), None)
-            inc = next((cols[k] for k in ("rel. abundance", "relative intensity", "intensity",
-                                          "abundance", "height", "int") if k in cols), None)
-            if mzc is not None and inc is not None:
-                d = pd.DataFrame({"m/z": pd.to_numeric(df[mzc], errors="coerce"),
-                                  "Rel. Abundance": pd.to_numeric(df[inc], errors="coerce")})
-                d = d.dropna()
-                d = d[d["m/z"] > 0]
-                if not d.empty:
-                    d["Rel. Abundance"] = d["Rel. Abundance"] / d["Rel. Abundance"].max() * 100
-                    return d.sort_values("m/z").reset_index(drop=True)
+            xl = pd.ExcelFile(io.BytesIO(data))
+            order = sorted(xl.sheet_names, key=lambda n: 0 if n.lower() in
+                           ("spectrum", "spektar", "спектър") else 1)
+            for sh in order:
+                d, hint, note = peaks_from_table(pd.read_excel(xl, sheet_name=sh))
+                if d is not None:
+                    return d, hint, f"лист „{sh}“. " + note
         except Exception:
             pass
-    return read_peak_text(text)
+        return None, None, ""
+    text = data.decode("utf-8-sig", errors="ignore") if isinstance(data, bytes) else str(data)
+    try:
+        df = pd.read_csv(io.StringIO(text), sep=None, engine="python")
+        d, hint, note = peaks_from_table(df)
+        if d is not None:
+            return d, hint, note
+    except Exception:
+        pass
+    return read_peak_text(text), None, ""
 
 
 # ==========================================================
@@ -762,3 +804,156 @@ def pubchem_lookup(name, timeout=15):
             elif r.status_code == 404:
                 break             # това име го няма -> следващия вариант
     return None
+
+
+# ==========================================================
+# MS/MS СПЕКТРИ ОТ PUBCHEM (PUG-View, раздел Spectral Information)
+# ==========================================================
+# PubChem събира експериментални MS/MS спектри от MassBank, MoNA, GNPS, HMDB и др.
+# (обикновено „Top 5 Peaks“ — петте най-интензивни йона, плюс прекурсор, адукт,
+# йонизация, енергия на сблъсък и линк към оригиналния запис).
+_PUG = "https://pubchem.ncbi.nlm.nih.gov/rest/pug"
+_PUG_VIEW = "https://pubchem.ncbi.nlm.nih.gov/rest/pug_view/data/compound/{}/JSON"
+MS_HEADINGS = ("MS-MS", "LC-MS", "Other MS")
+
+
+def pubchem_cid(smiles=None, name=None, timeout=20):
+    """CID по структура (InChIKey от RDKit, после SMILES) или по име."""
+    import urllib.parse
+    import requests
+    tries = []
+    if smiles and RDKIT_AVAILABLE:
+        try:
+            from rdkit.Chem import inchi
+            key = inchi.MolToInchiKey(Chem.MolFromSmiles(smiles))
+            if key:
+                tries.append(("get", f"{_PUG}/compound/inchikey/{key}/cids/JSON", None))
+        except Exception:
+            pass
+    if smiles:
+        tries.append(("post", f"{_PUG}/compound/smiles/cids/JSON", {"smiles": smiles}))
+    for q in _name_variants(name or "") if name else []:
+        tries.append(("get", f"{_PUG}/compound/name/{urllib.parse.quote(q)}/cids/JSON", None))
+    for how, url, data in tries:
+        try:
+            r = (requests.post(url, data=data, timeout=timeout) if how == "post"
+                 else requests.get(url, timeout=timeout))
+        except Exception as e:
+            raise RuntimeError(f"Няма връзка с PubChem: {e}")
+        if r.status_code == 200:
+            try:
+                cids = r.json()["IdentifierList"]["CID"]
+                if cids and cids[0]:
+                    return int(cids[0])
+            except Exception:
+                pass
+    return None
+
+
+def _strings(info):
+    v = info.get("Value", {}) or {}
+    out = [x.get("String", "") for x in v.get("StringWithMarkup", []) or []]
+    if not out and v.get("Number") is not None:
+        out = [str(n) for n in v["Number"]]
+    return [o for o in out if o]
+
+
+def _peaks_from_strings(strings):
+    peaks = []
+    for st_ in strings:
+        for line in re.split(r"[\n;]+", st_):
+            nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", line)]
+            if len(nums) >= 2:
+                peaks.append((nums[0], nums[1]))
+            elif len(nums) == 1:
+                peaks.append((nums[0], 100.0))
+    return peaks
+
+
+def parse_pugview_spectra(js):
+    """Разчита PUG-View JSON до списък спектри: dict(heading, source, url, id, precursor,
+    adduct, polarity, instrument, energy, peaks[(mz, int)])."""
+    rec = js.get("Record", {})
+    refs = {r.get("ReferenceNumber"): r for r in rec.get("Reference", []) or []}
+    out = []
+
+    def finish(cur):
+        if cur and cur.get("peaks"):
+            out.append(cur)
+
+    def walk(sec):
+        h = sec.get("TOCHeading", "")
+        if h in MS_HEADINGS:
+            cur, seen, last_ref = None, set(), object()
+            for info in sec.get("Information", []) or []:
+                nm = (info.get("Name") or "").strip()
+                refn = info.get("ReferenceNumber")
+                key = nm.lower()
+                new_rec = (refn != last_ref or key in seen
+                           or key in ("spectra id", "accession id", "mona id", "id"))
+                if new_rec and cur is not None and (key in seen or refn != last_ref
+                                                     or cur.get("peaks")):
+                    finish(cur)
+                    cur = None
+                if cur is None:
+                    ref = refs.get(refn, {})
+                    cur = {"heading": h, "source": ref.get("SourceName", ""),
+                           "url": ref.get("URL", ""), "id": "", "precursor": None,
+                           "adduct": "", "polarity": "", "instrument": "", "energy": "",
+                           "peaks": []}
+                    seen = set()
+                last_ref = refn
+                seen.add(key)
+                vals = _strings(info)
+                if "peak" in key:
+                    cur["peaks"] += _peaks_from_strings(vals)
+                elif "precursor m/z" in key or key in ("precursor mz", "precursor_mz"):
+                    m = re.search(r"\d+\.\d+|\d+", " ".join(vals))
+                    cur["precursor"] = float(m.group()) if m else None
+                elif "precursor type" in key or "adduct" in key:
+                    cur["adduct"] = " ".join(vals)
+                elif "ionization mode" in key or key in ("ion mode", "ionmode", "polarity"):
+                    t = " ".join(vals).lower()
+                    cur["polarity"] = "-" if "neg" in t else ("+" if "pos" in t else "")
+                elif "instrument" in key:
+                    cur["instrument"] = (cur["instrument"] + " " + " ".join(vals)).strip()
+                elif "collision energy" in key or key == "energy":
+                    cur["energy"] = " ".join(vals)
+                elif key in ("spectra id", "accession id", "mona id", "id", "splash"):
+                    cur["id"] = cur["id"] or " ".join(vals)
+            finish(cur)
+        for sub in sec.get("Section", []) or []:
+            walk(sub)
+
+    for sec in rec.get("Section", []) or []:
+        walk(sec)
+    for r in out:
+        if not r["polarity"] and r["adduct"]:
+            a = r["adduct"].strip()
+            r["polarity"] = "-" if a.endswith("-") else ("+" if a.endswith("+") else "")
+        r["peaks"] = sorted({(round(m, 4), i) for m, i in r["peaks"] if m > 0})
+    return out
+
+
+def pubchem_ms_spectra(cid, timeout=25):
+    """Всички MS/MS (LC-MS) спектри, които PubChem показва за това съединение."""
+    import requests
+    out = []
+    for h in MS_HEADINGS:
+        try:
+            r = requests.get(_PUG_VIEW.format(cid), params={"heading": h}, timeout=timeout)
+        except Exception as e:
+            raise RuntimeError(f"Няма връзка с PubChem: {e}")
+        if r.status_code == 200:
+            try:
+                out += parse_pugview_spectra(r.json())
+            except Exception:
+                pass
+    # без дубликати (един и същ запис под две заглавия)
+    seen, uniq = set(), []
+    for r in out:
+        k = (r["source"], r["id"], tuple(r["peaks"]))
+        if k not in seen:
+            seen.add(k)
+            uniq.append(r)
+    return uniq
