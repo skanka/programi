@@ -165,13 +165,19 @@ def classify_flavonoid_core(mol):
     (клас_име, match_tuple, atom_roles, bond_pairs, източник) или None."""
     if not RDKIT_AVAILABLE:
         return None
-    for cls_name, smarts, atom_roles, bond_pairs, source in _FLAVONOID_CORE_PATTERNS:
-        patt = Chem.MolFromSmarts(smarts)
-        if patt is None:
-            continue
-        match = mol.GetSubstructMatch(patt)
-        if match:
-            return cls_name, match, atom_roles, bond_pairs, source
+    # Шаблоните са записани с алифатен C-пръстен; RDKit обаче възприема пиранона на
+    # флавоните/флавонолите като ароматен (обичайният SMILES, напр. от PubChem) и тогава
+    # SMARTS не съвпада. Втори проход: същото ядро, прочетено като SMILES — RDKit го
+    # ароматизира по същия начин като молекулата, а редът на атомите е същият, така че
+    # atom_roles важат. Типовете връзки остават строги (катехинът не съвпада с флавон).
+    for use_smiles in (False, True):
+        for cls_name, smarts, atom_roles, bond_pairs, source in _FLAVONOID_CORE_PATTERNS:
+            patt = Chem.MolFromSmiles(smarts) if use_smiles else Chem.MolFromSmarts(smarts)
+            if patt is None:
+                continue
+            match = mol.GetSubstructMatch(patt)
+            if match:
+                return cls_name, match, atom_roles, bond_pairs, source
     return None
 
 

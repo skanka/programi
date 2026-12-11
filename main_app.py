@@ -63,6 +63,9 @@ with col1:
     if st.button("🔬 HRMS анализатор — Ficus carica", use_container_width=True):
         st.switch_page("pages/HRMS Ficus carica.py")
 
+    if st.button("✂️ Фрагментно студио (MS/MS)", use_container_width=True):
+        st.switch_page("pages/Fragment Studio.py")
+
 with col2:
     st.markdown("### 🧪 Физикохимия")
     if st.button("💧 Surface Tension", use_container_width=True):

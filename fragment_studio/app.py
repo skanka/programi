@@ -1,0 +1,767 @@
+# -*- coding: utf-8 -*-
+"""
+Фрагментно студио — анализ на фрагментните йони (MS/MS) върху структурата.
+
+Работен ред (табове 1 → 5):
+  1. Структура  — чертаеш (Ketcher), SMILES, .mol от ChemDraw, бърз избор, PubChem,
+                  или я взимаш от HRMS анализатора.
+  2. Спектър    — файл (TXT/CSV/mzML), поставен списък или от HRMS анализатора.
+  3. Загуби     — какви неутрални молекули се губят от прекурсора и между пиковете.
+  4. Фрагменти  — автоматично (in silico), ръчно рязане на връзки, начертан фрагмент;
+                  точна маса, експериментална маса и грешка в ppm.
+  5. Таблица    — събраните фрагменти, редакция на експерименталните маси, схема,
+                  износ в Excel / SVG.
+"""
+import io
+import os
+import sys
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+HRMS_DIR = os.path.join(os.path.dirname(APP_DIR), "hrms_ficus")
+for _p in (APP_DIR, HRMS_DIR):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import fragment_core as F   # noqa: E402
+
+try:
+    from streamlit_ketcher import st_ketcher
+    KETCHER = True
+except ImportError:
+    KETCHER = False
+
+st.set_page_config(page_title="Фрагментно студио", layout="wide", page_icon="✂️")
+
+try:
+    _ST_VER = tuple(int(x) for x in st.__version__.split(".")[:2])
+except Exception:
+    _ST_VER = (1, 32)
+WIDE = {"width": "stretch"} if _ST_VER >= (1, 49) else {"use_container_width": True}
+
+
+def _no_browser_translate():
+    """Страницата е на български и не се превежда (Google Translate чупи Streamlit)."""
+    js = """<script>
+try { const d = window.parent.document;
+  d.documentElement.setAttribute("lang", "bg"); d.documentElement.setAttribute("translate", "no");
+  d.documentElement.classList.add("notranslate");
+  if (!d.querySelector('meta[name="google"]')) { const m = d.createElement("meta");
+    m.name = "google"; m.content = "notranslate"; d.head.appendChild(m); } } catch (e) {}
+</script>"""
+    import inspect
+    try:
+        if "unsafe_allow_javascript" in inspect.signature(st.html).parameters:
+            st.html(js, unsafe_allow_javascript=True)
+            return
+    except Exception:
+        pass
+    try:
+        import streamlit.components.v1 as _c
+        _c.html(js, height=0)
+    except Exception:
+        pass
+
+
+_no_browser_translate()
+
+st.markdown("""<style>
+.block-container {padding-top: 2.2rem;}
+div[data-testid="stMetricValue"] {font-size: 1.25rem;}
+.fs-svg svg {max-width: 100%; height: auto;}
+</style>""", unsafe_allow_html=True)
+
+if not F.RDKIT_AVAILABLE:
+    st.error("Нужен е пакетът RDKit (`pip install rdkit`).")
+    st.stop()
+
+# ----------------------------------------------------------------- състояние
+# Данните се пазят в ключове, които не са на полета — те не се губят при смяна на
+# страницата в портала. Полетата (fsw_*) се записват повторно, за да се запазят.
+for _k, _v in {"_fs_smiles": "", "_fs_name": "", "_fs_peaks": None, "_fs_spec_label": "",
+               "_fs_prec_hint": None, "_fs_table": [], "_fs_auto": None,
+               "_fs_kver": 0, "_fs_pver": 0, "_fs_tver": 0}.items():
+    st.session_state.setdefault(_k, _v)
+for _k in list(st.session_state.keys()):
+    if isinstance(_k, str) and _k.startswith("fsw_"):
+        try:
+            st.session_state[_k] = st.session_state[_k]
+        except Exception:
+            pass
+
+
+def set_structure(smiles, name="", bump=True):
+    m = F.mol_from_smiles(smiles)
+    if m is None:
+        st.error("Невалидна структура / SMILES.")
+        return False
+    st.session_state["_fs_smiles"] = F.Chem.MolToSmiles(m)
+    st.session_state["_fs_name"] = name
+    st.session_state["fsw_name_edit"] = name
+    st.session_state["_fs_auto"] = None
+    if bump:
+        st.session_state["_fs_kver"] += 1        # презарежда редактора с новата структура
+    return True
+
+
+def set_spectrum(df, label, prec_hint=None):
+    st.session_state["_fs_peaks"] = df.reset_index(drop=True)
+    st.session_state["_fs_spec_label"] = label
+    st.session_state["_fs_prec_hint"] = prec_hint
+    st.session_state["_fs_auto"] = None
+    st.session_state["_fs_pver"] += 1
+    st.session_state.pop("fsw_prec_exp", None)
+
+
+def safe_select(label, options, key, default=0, **kw):
+    """selectbox с текстови опции; ако запазената стойност вече не е сред опциите
+    (сменена структура/настройки), се връща към подразбиращата се."""
+    if key in st.session_state and st.session_state[key] not in options:
+        del st.session_state[key]
+    return st.selectbox(label, options, index=min(default, max(0, len(options) - 1)),
+                        key=key, **kw)
+
+
+def svg_block(svg):
+    st.markdown(f'<div class="fs-svg">{svg}</div>', unsafe_allow_html=True)
+
+
+def nice_label(ion_counts, frag=None):
+    """Етикет на йона: RDA -> ^1,3A⁻; иначе [M−H−загуба]⁻ (какво е загубено от прекурсора)."""
+    r = F.rdbe(ion_counts)
+    rad = "" if abs(r - round(r)) > 0.25 else "•"
+    ch = "⁻" if Z < 0 else "⁺"
+    if frag is not None and frag.get("rda"):
+        return f"^{frag['rda']}{ch}{rad}"
+    if PREC_ION:
+        loss = F.add_counts(PREC_ION, ion_counts, -1)
+        core = ADDUCT.split("]")[0].lstrip("[").replace("-", "−") if ADDUCT.startswith("[") else "M"
+        if loss and all(v > 0 for v in loss.values()):
+            return f"[{core}−{F.fmt_formula(loss)}]{ch}{rad}"
+        if not loss:
+            return f"[{core}]{ch}"
+    return F.fmt_formula(ion_counts) + ch + rad
+
+
+def add_to_table(label, ion_counts, z, exp_mz, source, smiles=""):
+    theor = F.mass_of(ion_counts) - z * F.E
+    st.session_state["_fs_table"].append({
+        "Етикет": label, "Формула на йона": F.fmt_formula(ion_counts),
+        "Заряд": "−" if z < 0 else "+", "m/z теор.": round(theor, 5),
+        "m/z експ.": round(float(exp_mz), 5) if exp_mz else None,
+        "Произход": source, "SMILES": smiles})
+    st.session_state["_fs_tver"] += 1
+
+
+# ----------------------------------------------------------------- страничен панел
+with st.sidebar:
+    st.markdown("### ✂️ Фрагментно студио")
+    with st.expander("⚡ Йонизация", expanded=True):
+        pol_lbl = st.radio("Полярност", ["Негативна (−)", "Позитивна (+)"], key="fsw_pol",
+                           horizontal=True)
+        POL = "-" if pol_lbl.startswith("Негатив") else "+"
+        _ad_opts = F.NEG_ADDUCTS if POL == "-" else F.POS_ADDUCTS
+        if st.session_state.get("fsw_adduct") not in _ad_opts:
+            st.session_state["fsw_adduct"] = _ad_opts[0]
+        ADDUCT = st.selectbox("Прекурсорен йон", _ad_opts, key="fsw_adduct")
+        Z = -1 if POL == "-" else 1
+    with st.expander("🎯 Точност", expanded=True):
+        TOL = st.number_input("Толеранс (ppm)", 0.5, 50.0, 5.0, 0.5, key="fsw_tol")
+        MINREL = st.number_input("Мин. интензитет на пик (%)", 0.0, 50.0, 1.0, 0.5,
+                                 key="fsw_minrel")
+    with st.expander("✂️ Фрагментиране", expanded=False):
+        MAXCUTS = st.slider("Макс. разкъсани връзки наведнъж", 1, 3, 2, key="fsw_cuts",
+                            help="2 покрива загуби на заместители и RDA на пръстен; 3 — по-сложни "
+                                 "фрагменти (по-бавно, повече случайни съвпадения).")
+        HRANGE = st.select_slider("Водородни премествания (спрямо фрагмента, затворен с H)",
+                                  options=[-4, -3, -2, -1, 0, 1, 2], value=(-3, 1),
+                                  key="fsw_hrange")
+        MINMASS = st.number_input("Мин. маса на фрагмент (Da)", 10.0, 500.0, 40.0, 5.0,
+                                  key="fsw_minmass")
+        HETERO = st.checkbox("Разкъсвай и ароматни хетеропръстени (пиранон, фуран — RDA)",
+                             value=True, key="fsw_hetero")
+    st.caption("F = неутралният фрагмент, затворен с H на всяка разкъсана връзка. "
+               "[F−H]⁻ / [F+H]⁺ са четноелектронни (EE, най-чести); [F]⁻• / [F−2H]⁻• — "
+               "радикалови (OE).")
+
+# ----------------------------------------------------------------- текущо състояние
+MOL = F.mol_from_smiles(st.session_state["_fs_smiles"]) if st.session_state["_fs_smiles"] else None
+INFO = F.mol_info(MOL) if MOL is not None else None
+PEAKS = st.session_state["_fs_peaks"]
+PREC_ION = PREC_MZ = None
+if INFO:
+    PREC_ION, PREC_MZ, _z = F.precursor_ion(INFO["counts"], ADDUCT, INFO["charge"])
+
+st.markdown("### ✂️ Фрагментно студио — анализ на фрагментните йони")
+m1, m2, m3, m4, m5 = st.columns([2.2, 1.4, 1.6, 1.2, 1])
+m1.metric("Структура", (st.session_state["_fs_name"] or INFO["formula"])[:34] if INFO else "—",
+          INFO["formula"] if INFO and st.session_state["_fs_name"] else None,
+          delta_color="off")
+m2.metric(f"Прекурсор {ADDUCT} (теор.)", f"{PREC_MZ:.4f}" if PREC_MZ else "—")
+_pexp = st.session_state.get("fsw_prec_exp")
+m3.metric("Прекурсор (експ.)", f"{_pexp:.4f}" if _pexp else "—",
+          f"{F.ppm(PREC_MZ, _pexp):+.2f} ppm" if (_pexp and PREC_MZ) else None, delta_color="off")
+m4.metric("Пикове", len(PEAKS) if PEAKS is not None else "—")
+m5.metric("В таблицата", len(st.session_state["_fs_table"]))
+
+T1, T2, T3, T4, T5 = st.tabs(["✏️ 1 · Структура", "📈 2 · Спектър", "➖ 3 · Неутрални загуби",
+                              "✂️ 4 · Фрагментиране", "📋 5 · Таблица и схема"])
+
+# ================================================================== 1. СТРУКТУРА
+with T1:
+    o1, o2, o3, o4 = st.columns(4)
+    with o1:
+        st.markdown("**Бърз избор** (смокиня)")
+        quick = st.selectbox("Съединение", ["—"] + list(F.COMMON_COMPOUNDS), key="fsw_quick",
+                             label_visibility="collapsed")
+        if st.button("Зареди", key="fsb_quick", disabled=quick == "—", **WIDE):
+            set_structure(F.COMMON_COMPOUNDS[quick], quick)
+            st.rerun()
+    with o2:
+        st.markdown("**SMILES**")
+        smi_in = st.text_input("SMILES", key="fsw_smiles_txt", label_visibility="collapsed",
+                               placeholder="O=c1c(O)c(-c2ccc(O)c(O)c2)oc2cc(O)cc(O)c12")
+        if st.button("Приложи SMILES", key="fsb_smiles", disabled=not smi_in, **WIDE):
+            if set_structure(smi_in, ""):
+                st.rerun()
+    with o3:
+        st.markdown("**PubChem** (по име)")
+        pc_name = st.text_input("Име", key="fsw_pc_name", label_visibility="collapsed",
+                                placeholder="rutin, bergapten, chlorogenic acid")
+        if st.button("Търси в PubChem", key="fsb_pubchem", disabled=not pc_name, **WIDE):
+            try:
+                with st.spinner("PubChem…"):
+                    res = F.pubchem_lookup(pc_name)
+                if res and set_structure(res["smiles"], res["name"]):
+                    st.toast(f"PubChem CID {res['cid']}: {res['formula']}")
+                    st.rerun()
+                elif not res:
+                    st.warning("Няма намерено съединение с това име.")
+            except Exception as e:
+                st.error(str(e))
+    with o4:
+        st.markdown("**ChemDraw** (.mol / .sdf)")
+        molf = st.file_uploader("mol/sdf", type=["mol", "sdf"], key="fsu_mol",
+                                label_visibility="collapsed",
+                                help="В ChemDraw: File → Save As → MDL Molfile (.mol)")
+        if molf is not None and st.button("Зареди .mol", key="fsb_mol", **WIDE):
+            txt = molf.getvalue().decode("utf-8", errors="ignore")
+            mm = F.Chem.MolFromMolBlock(txt.split("$$$$")[0])
+            if mm is None:
+                st.error("Файлът не може да бъде прочетен.")
+            elif set_structure(F.Chem.MolToSmiles(mm), os.path.splitext(molf.name)[0]):
+                st.rerun()
+
+    # --- от HRMS анализатора (същата сесия на портала) ---
+    hr_df = st.session_state.get("last_id_df")
+    if isinstance(hr_df, pd.DataFrame) and not hr_df.empty:
+        top = hr_df.iloc[0]
+        h1, h2 = st.columns([4, 1.4])
+        h1.info(f"📥 HRMS анализаторът предлага: **{top['Съединение']}** ({top['Формула']})")
+        if h2.button("Вземи структурата (PubChem)", key="fsb_hr_pc", **WIDE):
+            try:
+                with st.spinner("PubChem…"):
+                    res = F.pubchem_lookup(str(top["Съединение"]))
+                if res:
+                    if res["formula"] and res["formula"] != top["Формула"]:
+                        st.warning(f"PubChem върна {res['formula']}, а кандидатът е "
+                                   f"{top['Формула']} — провери структурата.")
+                    set_structure(res["smiles"], str(top["Съединение"]))
+                    st.rerun()
+                else:
+                    st.warning("PubChem не намери това име — начертай структурата.")
+            except Exception as e:
+                st.error(str(e))
+
+    if KETCHER:
+        with st.expander("✏️ Редактор — начертай или промени структурата (после натисни **Apply**)",
+                         expanded=MOL is None):
+            drawn = st_ketcher(st.session_state["_fs_smiles"], height=520,
+                               key=f"fs_ketcher_{st.session_state['_fs_kver']}")
+            if drawn and drawn != st.session_state["_fs_smiles"]:
+                m_d = F.mol_from_smiles(drawn)
+                if m_d is not None and F.Chem.MolToSmiles(m_d) != st.session_state["_fs_smiles"]:
+                    set_structure(drawn, "начертана структура", bump=False)
+                    st.rerun()
+    else:
+        st.info("Редакторът за рисуване (streamlit-ketcher) не е инсталиран — използвай "
+                "SMILES, .mol файл или бързия избор.")
+    st.session_state.setdefault("fsw_name_edit", st.session_state["_fs_name"])
+    st.text_input("Име на съединението (за таблицата и схемата)", key="fsw_name_edit",
+                  on_change=lambda: st.session_state.update(
+                      _fs_name=st.session_state["fsw_name_edit"]))
+
+    if MOL is not None:
+        st.divider()
+        d1, d2 = st.columns([3, 2])
+        with d1:
+            show_idx = st.checkbox("Номера на атомите", value=False, key="fsw_show_idx")
+            svg_block(F.draw_svg(MOL, 620, 420, atom_idx=show_idx))
+            st.caption(st.session_state["_fs_name"] or INFO["formula"])
+        with d2:
+            st.markdown(f"**Брутна формула:** {INFO['formula']}  \n"
+                        f"**Моноизотопна маса:** {INFO['mass']:.5f} Da  \n"
+                        f"**DBE:** {INFO['rdbe']:g} · **тежки атоми:** {INFO['heavy_atoms']}")
+            st.markdown(f"**Прекурсор {ADDUCT}:** {F.fmt_formula(PREC_ION)} · "
+                        f"**{PREC_MZ:.5f}**")
+            st.dataframe(F.adduct_table(INFO["counts"], POL), hide_index=True, **WIDE)
+            st.code(INFO["smiles"], language=None)
+
+# ================================================================== 2. СПЕКТЪР
+with T2:
+    src = st.radio("Източник:", ["📄 Файл (TXT / CSV / mzML)", "📋 Постави списък",
+                                 "📥 От HRMS анализатора"], horizontal=True, key="fsw_src")
+    if src.startswith("📄"):
+        up = st.file_uploader("Спектър: m/z + интензитет (TXT/CSV), или .mzML с MS/MS сканове",
+                              type=["txt", "csv", "tsv", "mzml"], key="fsu_spec")
+        if up is not None and up.name.lower().endswith(".mzml"):
+            try:
+                import lcms_reader as L
+                tmp = os.path.join(L.DEFAULT_CACHE_DIR, "uploads")
+                os.makedirs(tmp, exist_ok=True)
+                pth = os.path.join(tmp, os.path.basename(up.name))
+                with open(pth, "wb") as fh:
+                    fh.write(up.getbuffer())
+                run = L.open_run(pth)
+                idx2 = run.scan_indices(2)
+                if len(idx2) == 0:
+                    st.warning("В този файл няма MS/MS сканове.")
+                else:
+                    near = PREC_MZ or 0
+                    order = sorted(idx2, key=lambda i: (abs(run.prec[i] - near) if near else 0,
+                                                        run.rt[i]))
+                    sc = st.selectbox(f"MS/MS скан ({len(idx2)})", order[:500], key="fsw_scan",
+                                      format_func=lambda i: f"прекурсор {run.prec[i]:.4f} · "
+                                                            f"RT {run.rt[i]:.2f} мин · скан {i}")
+                    if st.button("Зареди скана", key="fsb_scan"):
+                        mz, it = run.peaks(sc)
+                        df = pd.DataFrame({"m/z": mz, "Rel. Abundance": it / it.max() * 100})
+                        set_spectrum(df, f"{up.name} · MS/MS {run.prec[sc]:.4f} @ "
+                                         f"{run.rt[sc]:.2f} мин", float(run.prec[sc]))
+                        st.rerun()
+            except Exception as e:
+                st.error(f"mzML не може да бъде прочетен: {e}")
+        elif up is not None and st.button("Зареди спектъра", key="fsb_spec"):
+            df = F.read_peak_file(up.getvalue(), up.name)
+            if df is None:
+                st.error("Не са разчетени пикове — нужни са две колони: m/z и интензитет.")
+            else:
+                set_spectrum(df, up.name)
+                st.rerun()
+    elif src.startswith("📋"):
+        txt = st.text_area("По един пик на ред: m/z интензитет (или само m/z)", height=180,
+                           key="fsw_paste", placeholder="609.1461 30\n301.0354 60\n300.0276 100")
+        if st.button("Зареди списъка", key="fsb_paste", disabled=not txt.strip()):
+            df = F.read_peak_text(txt)
+            if df is None:
+                st.error("Не са разчетени пикове.")
+            else:
+                set_spectrum(df, "поставен списък")
+                st.rerun()
+    else:
+        hr = st.session_state.get("active_spectrum")
+        if not hr:
+            st.info("В HRMS анализатора няма отворен спектър. Там отвори пик от LC-MS "
+                    "таблицата („🔬 Отвори в пълния анализ“) или качи спектър, после се върни.")
+        else:
+            st.caption(f"Отворен в HRMS: **{hr['label']}** · {hr.get('source', '')}")
+            if st.button("📥 Вземи този спектър", key="fsb_hr_spec"):
+                set_spectrum(hr["df"][["m/z", "Rel. Abundance"]].astype(float).copy(),
+                             f"HRMS: {hr['label']}", hr.get("precursor"))
+                st.rerun()
+
+    PEAKS = st.session_state["_fs_peaks"]
+    if PEAKS is not None:
+        st.divider()
+        st.markdown(f"**Спектър:** {st.session_state['_fs_spec_label']} · {len(PEAKS)} пика")
+        # прекурсор: подсказка от източника -> най-близкия пик до теоретичния -> базовия
+        hint = st.session_state["_fs_prec_hint"]
+        if hint is None and PREC_MZ:
+            nb = F.nearest_peak(PREC_MZ, PEAKS, 20)
+            hint = nb["mz"] if nb else PREC_MZ
+        if hint is None:
+            hint = float(PEAKS["m/z"].max())
+        e1, e2 = st.columns([1, 2])
+        prec_exp = e1.number_input("Експериментален прекурсор m/z", 0.0, 5000.0, float(hint),
+                                   format="%.4f", key="fsw_prec_exp")
+        if PREC_MZ:
+            err = F.ppm(PREC_MZ, prec_exp)
+            (e2.success if abs(err) <= TOL else e2.error)(
+                f"Теоретично {ADDUCT}: {PREC_MZ:.4f} · грешка **{err:+.2f} ppm**"
+                + ("" if abs(err) <= TOL else " — провери структурата или адукта"))
+        # графика
+        auto = st.session_state["_fs_auto"]
+        lbl_map = {}
+        if auto is not None and not auto["match"].empty:
+            for _, r in auto["match"].iterrows():
+                lbl_map[round(r["m/z (експ.)"], 4)] = r["Формула на йона"]
+        for row in st.session_state["_fs_table"]:
+            if row.get("m/z експ."):
+                lbl_map[round(row["m/z експ."], 4)] = row["Етикет"]
+        fig = go.Figure()
+        for mz, it in zip(PEAKS["m/z"], PEAKS["Rel. Abundance"]):
+            lab = lbl_map.get(round(mz, 4))
+            fig.add_trace(go.Scatter(x=[mz, mz], y=[0, it], mode="lines", showlegend=False,
+                                     line=dict(color="#1c4fa1" if lab else "#adb5bd", width=1.8),
+                                     hovertemplate=f"{mz:.4f} · {it:.1f}%"
+                                                   + (f" · {lab}" if lab else "") + "<extra></extra>"))
+        top = PEAKS.sort_values("Rel. Abundance", ascending=False).head(14)
+        for mz, it in zip(top["m/z"], top["Rel. Abundance"]):
+            lab = lbl_map.get(round(mz, 4))
+            fig.add_annotation(x=mz, y=it, text=f"{mz:.4f}" + (f"<br>{lab}" if lab else ""),
+                               showarrow=False, yshift=14, font=dict(size=10))
+        fig.update_layout(height=360, margin=dict(t=20, b=40), xaxis_title="m/z",
+                          yaxis_title="Отн. интензитет (%)", yaxis=dict(range=[0, 118]),
+                          template="plotly_white")
+        st.plotly_chart(fig, **WIDE)
+        st.caption("Пиковете могат да се поправят или добавят ръчно в таблицата (например "
+                   "експериментални маси от MestReNova).")
+        edited = st.data_editor(PEAKS, num_rows="dynamic", hide_index=True, height=240, **WIDE,
+                                key=f"fs_peaks_editor_{st.session_state['_fs_pver']}",
+                                column_config={"m/z": st.column_config.NumberColumn(format="%.4f"),
+                                               "Rel. Abundance": st.column_config.NumberColumn(
+                                                   "Интензитет (%)", format="%.1f")})
+        if st.button("💾 Запази промените в пиковете", key="fsb_peaks_save"):
+            ed = edited.dropna().astype(float)
+            ed = ed[ed["m/z"] > 0].sort_values("m/z")
+            st.session_state["_fs_peaks"] = ed.reset_index(drop=True)
+            st.session_state["_fs_auto"] = None
+            st.session_state["_fs_pver"] += 1
+            st.rerun()
+
+PREC_EXP = st.session_state.get("fsw_prec_exp") or PREC_MZ
+
+# ================================================================== 3. ЗАГУБИ
+with T3:
+    PEAKS = st.session_state["_fs_peaks"]
+    counts_for_loss = PREC_ION
+    if counts_for_loss is None:
+        mf = st.text_input("Няма структура — въведи брутната формула на прекурсорния ЙОН "
+                           "(напр. C27H29O16 за [M−H]⁻ на рутин):", key="fsw_ionformula")
+        counts_for_loss = F.parse_formula(mf) if mf else None
+    if PEAKS is None or not counts_for_loss or not PREC_EXP:
+        st.info("Нужни са спектър (таб 2) и структура (таб 1) или формула на прекурсора.")
+    else:
+        st.caption(f"Загуба = прекурсор ({PREC_EXP:.4f}) − пик. Формулата е подформула на "
+                   f"прекурсора {F.fmt_formula(counts_for_loss)} (не може да се загуби атом, "
+                   f"който молекулата няма); известните загуби са с име.")
+        lt = F.loss_table(PEAKS, PREC_EXP, counts_for_loss, TOL, MINREL)
+        if lt.empty:
+            st.info("Няма пикове под прекурсора над прага на интензитет.")
+        else:
+            def _hl(row):
+                c = "#e6f9ec" if row["Име"] not in ("—", "необяснена") else (
+                    "#fce4e4" if row["Име"] == "необяснена" else "")
+                return [f"background-color: {c}; color: #1e1e1e" if c else ""] * len(row)
+            st.dataframe(lt.style.apply(_hl, axis=1).format(
+                {"m/z (експ.)": "{:.4f}", "Загуба Δm": "{:.4f}", "Теор. загуба": "{:.4f}",
+                 "Грешка (ppm)": "{:+.2f}", "Интензитет (%)": "{:.1f}"}, na_rep="—"),
+                hide_index=True, **WIDE, height=min(480, 38 + 35 * len(lt)))
+            pick = st.multiselect("Добави в таблицата (пик → йон):",
+                                  [f"{r['m/z (експ.)']:.4f}  −{r['Формула на загубата']}"
+                                   for _, r in lt.iterrows() if r["Формула на загубата"] != "—"],
+                                  key="fsw_loss_pick")
+            if st.button("➕ Добави избраните", key="fsb_loss_add", disabled=not pick):
+                for p in pick:
+                    mz_s, loss = p.split("  −")
+                    ionc = F.add_counts(counts_for_loss, F.parse_formula(loss), -1)
+                    add_to_table(nice_label(ionc), ionc, Z, float(mz_s), "неутрална загуба")
+                st.rerun()
+        with st.expander("🔗 Загуби между пиковете (по-тежък → по-лек)"):
+            pw = F.pairwise_losses(PEAKS, counts_for_loss, TOL)
+            if pw.empty:
+                st.caption("Няма обясними разлики.")
+            else:
+                st.dataframe(pw, hide_index=True, **WIDE, height=min(420, 38 + 35 * len(pw)))
+
+# ================================================================== 4. ФРАГМЕНТИРАНЕ
+with T4:
+    PEAKS = st.session_state["_fs_peaks"]
+    if MOL is None:
+        st.info("Първо зареди структура (таб 1).")
+    else:
+        A, B, C = st.tabs(["🤖 Автоматично (in silico)", "✂️ Срежи връзки", "✏️ Начертай фрагмент"])
+
+        # ---------------------------------------------------------- автоматично
+        with A:
+            if PEAKS is None:
+                st.info("Зареди спектър (таб 2), за да се съпоставят фрагментите с пиковете.")
+            else:
+                st.caption("Разкъсват се всички комбинации от до "
+                           f"{MAXCUTS} връзки (+ RDA на C-пръстена при флавоноидите); всеки "
+                           "фрагмент се пресмята с водородни премествания и се търси в спектъра.")
+                key_auto = (st.session_state["_fs_smiles"], MAXCUTS, HRANGE, MINMASS, HETERO,
+                            TOL, MINREL, POL, st.session_state["_fs_pver"])
+                if st.button("✂️ Фрагментирай и съпостави", type="primary", key="fsb_auto"):
+                    with st.spinner("Фрагментиране…"):
+                        frags = F.enumerate_fragments(MOL, MAXCUTS, MINMASS, HETERO)
+                        mt = F.match_fragments(frags, PEAKS, POL, TOL, tuple(HRANGE), MINREL)
+                    st.session_state["_fs_auto"] = {"key": key_auto, "frags": frags, "match": mt}
+                auto = st.session_state["_fs_auto"]
+                if auto is not None and auto["key"] != key_auto:
+                    st.caption("Настройките са сменени — натисни бутона отново.")
+                if auto is not None:
+                    mt, frags = auto["match"], auto["frags"]
+                    pk = PEAKS[(PEAKS["Rel. Abundance"] >= MINREL)
+                               & ((PEAKS["m/z"] - (PREC_EXP or 0)).abs() > 0.02)]
+                    expl = F.explained_fraction(mt, PEAKS, MINREL, PREC_EXP)
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric("Генерирани фрагменти", len(frags))
+                    c2.metric("Обяснени пикове",
+                              f"{0 if mt.empty else int(((mt['m/z (експ.)'] - (PREC_EXP or 0)).abs() > 0.02).sum())}"
+                              f" / {len(pk)}")
+                    c3.metric("Обяснен интензитет", f"{expl * 100:.0f} %")
+                    if mt.empty:
+                        st.warning("Нито един пик не се обяснява с фрагмент на тази структура.")
+                    else:
+                        show = mt.drop(columns=["_frag", "_dh"])
+                        show.insert(2, "Етикет", [nice_label(F.parse_formula(r["Формула на йона"]),
+                                                             frags[int(r["_frag"])])
+                                                  for _, r in mt.iterrows()])
+                        st.dataframe(show.style.format(
+                            {"m/z (експ.)": "{:.4f}", "m/z (теор.)": "{:.4f}",
+                             "Грешка (ppm)": "{:+.2f}", "Интензитет (%)": "{:.1f}"}),
+                            hide_index=True, **WIDE, height=min(420, 38 + 35 * len(show)))
+                        _opts = [f"{i + 1}. {r['m/z (експ.)']:.4f} · {r['Йон']} "
+                                 f"{r['Формула на йона']} · {r['Произход']}"
+                                 for i, (_, r) in enumerate(mt.iterrows())]
+                        sel = _opts.index(safe_select("Покажи върху структурата:", _opts,
+                                                      "fsw_auto_pick"))
+                        row = mt.iloc[sel]
+                        fr = frags[int(row["_frag"])]
+                        v1, v2 = st.columns([3, 2])
+                        with v1:
+                            svg_block(F.draw_svg(MOL, 600, 400, highlight_atoms=fr["atoms"],
+                                                 highlight_bonds=F.fragment_bonds(MOL, fr["atoms"]),
+                                                 cut_bonds=fr["cuts"]))
+                            st.caption("🔵 фрагмент · 🔴 разкъсани връзки")
+                        with v2:
+                            fsmi = F.fragment_smiles(MOL, fr)
+                            fm = F.mol_from_smiles(fsmi) if fsmi else None
+                            if fm is not None:
+                                svg_block(F.draw_svg(fm, 340, 240, legend=F.fmt_formula(fr["counts"])))
+                            ionc = F.parse_formula(row["Формула на йона"])
+                            loss = F.add_counts(PREC_ION, ionc, -1) if PREC_ION else {}
+                            st.markdown(
+                                f"**{row['Йон']}** {row['Формула на йона']}  \n"
+                                f"теор. **{row['m/z (теор.)']:.4f}** · експ. "
+                                f"**{row['m/z (експ.)']:.4f}** · **{row['Грешка (ppm)']:+.2f} ppm**  \n"
+                                f"загуба от прекурсора: **{F.fmt_formula(loss) if loss and all(v > 0 for v in loss.values()) else '—'}**")
+                            if st.button("➕ Добави в таблицата", key="fsb_auto_add"):
+                                add_to_table(nice_label(ionc, fr), ionc, Z, row["m/z (експ.)"],
+                                             row["Произход"], fsmi)
+                                st.rerun()
+                        if st.button("➕ Добави всички обяснени пикове в таблицата",
+                                     key="fsb_auto_all"):
+                            for _, r in mt.iterrows():
+                                frx = frags[int(r["_frag"])]
+                                ic = F.parse_formula(r["Формула на йона"])
+                                add_to_table(nice_label(ic, frx), ic, Z,
+                                             r["m/z (експ.)"], r["Произход"],
+                                             F.fragment_smiles(MOL, frx))
+                            st.rerun()
+
+        # ---------------------------------------------------------- ръчно рязане
+        with B:
+            st.caption("Номерата върху връзките са техните индекси. Избери една връзка за "
+                       "разкъсване извън пръстен, или две в един пръстен (напр. RDA).")
+            svg_block(F.draw_svg(MOL, 760, 480, bond_idx=True,
+                                 cut_bonds=st.session_state.get(
+                                     f"fsw_cut_{abs(hash(st.session_state['_fs_smiles'])) % 10**8}", [])))
+            def _blabel(b):
+                bb = MOL.GetBondWithIdx(b)
+                a1, a2 = bb.GetBeginAtom(), bb.GetEndAtom()
+                t = {1.0: "единична", 1.5: "ароматна", 2.0: "двойна", 3.0: "тройна"}.get(
+                    bb.GetBondTypeAsDouble(), "")
+                return (f"{b}: {a1.GetSymbol()}{a1.GetIdx()}–{a2.GetSymbol()}{a2.GetIdx()} ({t}"
+                        f"{', в пръстен' if bb.IsInRing() else ''})")
+            cut_key = f"fsw_cut_{abs(hash(st.session_state['_fs_smiles'])) % 10**8}"
+            cuts = st.multiselect("Връзки за разкъсване", list(range(MOL.GetNumBonds())),
+                                  format_func=_blabel, key=cut_key)
+            if cuts:
+                pieces = F.cut_bonds(MOL, cuts)
+                if len(pieces) < 2:
+                    st.warning("Тези връзки не разделят молекулата (връзка в пръстен — избери "
+                               "и втора връзка в същия пръстен).")
+                for pi, pc in enumerate(pieces):
+                    st.markdown(f"---\n**Фрагмент {pi + 1}** · F = {F.fmt_formula(pc['counts'])} · "
+                                f"неутрална маса {pc['mass']:.5f} Da")
+                    g1, g2 = st.columns([1, 2])
+                    psmi = F.fragment_smiles(MOL, pc)
+                    with g1:
+                        pm = F.mol_from_smiles(psmi) if psmi else None
+                        if pm is not None:
+                            svg_block(F.draw_svg(pm, 300, 220))
+                    with g2:
+                        vrs = F.ion_variants(pc["counts"], POL, tuple(HRANGE))
+                        rows = []
+                        for v in vrs:
+                            nb = F.nearest_peak(v["mz"], PEAKS, TOL) if PEAKS is not None else None
+                            rows.append({"Йон": v["label"],
+                                         "Формула": F.fmt_formula(v["ion_counts"]),
+                                         "m/z теор.": round(v["mz"], 5),
+                                         "EE/OE": "EE" if v["even"] else "OE",
+                                         "Пик в спектъра": round(nb["mz"], 4) if nb else None,
+                                         "Грешка (ppm)": round(nb["ppm"], 2) if nb else None})
+                        st.dataframe(pd.DataFrame(rows), hide_index=True, **WIDE)
+                        h1, h2, h3 = st.columns([2, 2, 1])
+                        _vo = [f"{v['label']} {v['mz']:.4f}" for v in vrs]
+                        with h1:
+                            vi = _vo.index(safe_select(
+                                "Йон", _vo, f"fsw_cv_{cut_key}_{pi}",
+                                next((i for i, v in enumerate(vrs)
+                                      if v["dh"] == (-1 if POL == "-" else 1)), 0)))
+                        nb = F.nearest_peak(vrs[vi]["mz"], PEAKS, 50) if PEAKS is not None else None
+                        exp = h2.number_input("Експериментално m/z", 0.0, 5000.0,
+                                              float(nb["mz"]) if nb else 0.0, format="%.4f",
+                                              key=f"fsw_ce_{cut_key}_{pi}_{vi}")
+                        if exp > 0:
+                            st.caption(f"Грешка: **{F.ppm(vrs[vi]['mz'], exp):+.2f} ppm**")
+                        if h3.button("➕", key=f"fsb_cadd_{pi}", help="Добави в таблицата"):
+                            add_to_table(nice_label(vrs[vi]["ion_counts"]),
+                                         vrs[vi]["ion_counts"], Z, exp or None,
+                                         f"ръчно рязане: връзки {', '.join(map(str, cuts))}", psmi)
+                            st.rerun()
+
+        # ---------------------------------------------------------- начертан фрагмент
+        with C:
+            st.caption("Начертай фрагмента такъв, какъвто си го представяш (или въведи SMILES / "
+                       "формула) — програмата дава точната маса на йонните форми и грешката "
+                       "спрямо експерименталното m/z.")
+            fsmi = ""
+            if KETCHER:
+                fsmi = st_ketcher("", height=380, key="fs_ketcher_frag") or ""
+            c1, c2 = st.columns(2)
+            fs_txt = c1.text_input("…или SMILES на фрагмента", key="fsw_frag_smiles")
+            ff_txt = c2.text_input("…или брутна формула на неутралния фрагмент (напр. C7H4O4)",
+                                   key="fsw_frag_formula")
+            fcounts, fsrc = None, ""
+            if fs_txt or fsmi:
+                fm = F.mol_from_smiles(fs_txt or fsmi)
+                if fm is None:
+                    st.error("Невалиден SMILES.")
+                else:
+                    fcounts = F.mol_info(fm)["counts"]
+                    fsrc = F.Chem.MolToSmiles(fm)
+                    svg_block(F.draw_svg(fm, 320, 220, legend=F.fmt_formula(fcounts)))
+            elif ff_txt:
+                fcounts = F.parse_formula(ff_txt)
+            if fcounts:
+                if PREC_ION and any(fcounts.get(e, 0) > PREC_ION.get(e, 0) for e in fcounts if e != "H"):
+                    st.warning("Фрагментът съдържа атоми, които прекурсорът няма.")
+                st.markdown(f"F = **{F.fmt_formula(fcounts)}** · неутрална маса "
+                            f"**{F.mass_of(fcounts):.5f} Da**")
+                vrs = F.ion_variants(fcounts, POL, (min(HRANGE[0], -2), max(HRANGE[1], 1)))
+                rows = []
+                for v in vrs:
+                    nb = F.nearest_peak(v["mz"], PEAKS, TOL) if PEAKS is not None else None
+                    rows.append({"Йон": v["label"], "Формула": F.fmt_formula(v["ion_counts"]),
+                                 "m/z теор.": round(v["mz"], 5), "EE/OE": "EE" if v["even"] else "OE",
+                                 "Пик в спектъра": round(nb["mz"], 4) if nb else None,
+                                 "Грешка (ppm)": round(nb["ppm"], 2) if nb else None})
+                st.dataframe(pd.DataFrame(rows), hide_index=True, **WIDE)
+                k1, k2, k3 = st.columns([2, 2, 1])
+                _vo = [f"{v['label']} {v['mz']:.4f}" for v in vrs]
+                with k1:
+                    vi = _vo.index(safe_select(
+                        "Йон", _vo, "fsw_dv",
+                        next((i for i, v in enumerate(vrs) if v["dh"] == (-1 if POL == "-" else 1)), 0)))
+                nb = F.nearest_peak(vrs[vi]["mz"], PEAKS, 50) if PEAKS is not None else None
+                exp = k2.number_input("Експериментално m/z", 0.0, 5000.0,
+                                      float(nb["mz"]) if nb else 0.0, format="%.4f",
+                                      key=f"fsw_de_{vi}_{F.fmt_formula(fcounts)}")
+                if exp > 0:
+                    st.success(f"Теоретично {vrs[vi]['mz']:.5f} · експериментално {exp:.5f} · "
+                               f"грешка **{F.ppm(vrs[vi]['mz'], exp):+.2f} ppm**")
+                if k3.button("➕", key="fsb_dadd", help="Добави в таблицата"):
+                    add_to_table(nice_label(vrs[vi]["ion_counts"]),
+                                 vrs[vi]["ion_counts"], Z, exp or None, "начертан фрагмент", fsrc)
+                    st.rerun()
+
+# ================================================================== 5. ТАБЛИЦА И СХЕМА
+with T5:
+    tbl = st.session_state["_fs_table"]
+    if not tbl:
+        st.info("Таблицата е празна. Добавяй фрагменти от табове 3 и 4 (бутоните ➕).")
+    else:
+        df = pd.DataFrame(tbl)
+        df["Грешка (ppm)"] = [round(F.ppm(t, e), 2) if (e and t) else None
+                              for t, e in zip(df["m/z теор."], df["m/z експ."])]
+        df["Загуба от прекурсора"] = [
+            (lambda d: F.fmt_formula(d) if d and all(v > 0 for v in d.values()) else "—")(
+                F.add_counts(PREC_ION, F.parse_formula(f), -1)) if PREC_ION else "—"
+            for f in df["Формула на йона"]]
+        st.caption("Експерименталните m/z и етикетите се редактират направо в таблицата; "
+                   "грешката се преизчислява. Ред се трие с отметката отляво и Delete.")
+        ed = st.data_editor(
+            df.sort_values("m/z теор.", ascending=False), hide_index=True, num_rows="dynamic",
+            **WIDE, key=f"fs_table_editor_{st.session_state['_fs_tver']}",
+            disabled=["Формула на йона", "Заряд", "m/z теор.", "Грешка (ppm)",
+                      "Загуба от прекурсора"],
+            column_config={"m/z теор.": st.column_config.NumberColumn(format="%.5f"),
+                           "m/z експ.": st.column_config.NumberColumn(format="%.5f"),
+                           "Грешка (ppm)": st.column_config.NumberColumn(format="%+.2f"),
+                           "SMILES": st.column_config.TextColumn(width="small")})
+        b1, b2, b3 = st.columns(3)
+        if b1.button("💾 Запази промените", key="fsb_tbl_save", type="primary"):
+            keep = ["Етикет", "Формула на йона", "Заряд", "m/z теор.", "m/z експ.",
+                    "Произход", "SMILES"]
+            st.session_state["_fs_table"] = ed[keep].dropna(subset=["Формула на йона"]).to_dict("records")
+            st.session_state["_fs_tver"] += 1
+            st.rerun()
+        if b2.button("🗑️ Изчисти таблицата", key="fsb_tbl_clear"):
+            st.session_state["_fs_table"] = []
+            st.session_state["_fs_tver"] += 1
+            st.rerun()
+        # износ
+        sheets = {"Fragmenti": ed}
+        if st.session_state["_fs_peaks"] is not None:
+            sheets["Spektar"] = st.session_state["_fs_peaks"]
+            if PREC_ION and PREC_EXP:
+                sheets["Zagubi"] = F.loss_table(st.session_state["_fs_peaks"], PREC_EXP, PREC_ION,
+                                                TOL, MINREL)
+        meta = pd.DataFrame({"Параметър": ["Съединение", "SMILES", "Формула", "Прекурсор",
+                                           "m/z теор.", "m/z експ.", "Толеранс (ppm)", "Спектър"],
+                             "Стойност": [st.session_state["_fs_name"], st.session_state["_fs_smiles"],
+                                          INFO["formula"] if INFO else "", ADDUCT,
+                                          round(PREC_MZ, 5) if PREC_MZ else "",
+                                          round(PREC_EXP, 5) if PREC_EXP else "", TOL,
+                                          st.session_state["_fs_spec_label"]]})
+        sheets["Parametri"] = meta
+        buf = io.BytesIO()
+        with pd.ExcelWriter(buf, engine="openpyxl") as w:
+            for n, d in sheets.items():
+                if d is not None and not d.empty:
+                    d.to_excel(w, sheet_name=n, index=False)
+        b3.download_button("⬇️ Excel (фрагменти, загуби, спектър)", buf.getvalue(),
+                           file_name=f"fragmenti_{(st.session_state['_fs_name'] or 'struktura')[:30]}.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+        st.markdown("#### 🧬 Фрагментационна схема")
+        items = []
+        if MOL is not None:
+            items.append((MOL, f"{st.session_state['_fs_name'] or INFO['formula']}\n"
+                               f"{ADDUCT} {PREC_EXP or PREC_MZ:.4f}"))
+        for _, r in ed.sort_values("m/z теор.", ascending=False).iterrows():
+            m_r = F.mol_from_smiles(r["SMILES"]) if isinstance(r["SMILES"], str) and r["SMILES"] else None
+            if m_r is None:
+                continue
+            e_ = f"{r['m/z експ.']:.4f} ({r['Грешка (ppm)']:+.1f} ppm)" if pd.notna(r["m/z експ."]) \
+                and pd.notna(r["Грешка (ppm)"]) else f"{r['m/z теор.']:.4f}"
+            lossf = r["Загуба от прекурсора"]
+            items.append((m_r, f"{r['Етикет']}\n{e_}"
+                               + (f"\nзагуба −{lossf}" if lossf != "—" and lossf not in str(r["Етикет"]) else "")))
+        if len(items) > 1:
+            per_row = st.slider("Структури на ред", 2, 6, 4, key="fsw_grid_n")
+            svg = F.grid_svg(items, per_row, (280, 230))
+            svg_block(svg)
+            st.download_button("⬇️ Схемата като SVG (отваря се в ChemDraw / Inkscape / Word)",
+                               svg.encode("utf-8"), file_name="fragmentacionna_shema.svg",
+                               mime="image/svg+xml")
+        else:
+            st.caption("Схемата показва фрагментите, за които има структура (добавени от "
+                       "автоматичното или ръчното фрагментиране, или начертани).")
