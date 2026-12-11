@@ -1203,9 +1203,9 @@ if PAGE == "lcms":
                "ако няма MS/MS) и го идентифицира спрямо базата.")
 
     if IS_CLOUD:
-        st.info("☁️ Облачна версия: няма достъп до папките на компютъра ти — качи файловете "
-                "(.raw или .mzML). Големи файлове (> ~300 MB) е по-добре да се анализират в "
-                "локалната версия (start.bat), заради ограничената памет в облака.")
+        st.info("☁️ Облачна версия: няма достъп до папките на компютъра ти — качи .mzML файлове "
+                "(Thermo .raw се чете директно само в локалната версия, start.bat). Големи "
+                "файлове е по-добре да се анализират локално, заради ограничената памет в облака.")
     lc_src = st.radio("Откъде:", ["📁 Папка на компютъра", "⬆️ Качи файл"],
                       horizontal=True, key="lc_src", index=1 if IS_CLOUD else 0)
     lc_files = []
@@ -1320,11 +1320,10 @@ if PAGE == "lcms":
             ok_thermo, msg_thermo = lcms.thermo_reader_status()
             if lc_path.lower().endswith(".raw") and not ok_thermo:
                 if IS_CLOUD:
-                    st.info("☁️ В облака четецът за .raw се инсталира при обновяване на "
-                            "приложението (пакетите `fisher-py` от requirements.txt и "
-                            "`mono-complete` от packages.txt). Ако току-що е обновено, изчакай "
-                            "да приключи инсталацията и презареди (Reboot app от менюто ⋮). "
-                            "Междувременно: качи .mzML (конвертиран с ProteoWizard msconvert).")
+                    st.info("☁️ В облачната версия Thermo .raw не може да се чете директно (няма "
+                            ".NET среда). Качи .mzML — конвертирай .raw с ProteoWizard msconvert "
+                            "(Peak Picking: vendor) — или използвай локалната версия "
+                            "(hrms_ficus/start.bat), която чете .raw директно.")
                 else:
                     st.info("За директно четене на Thermo .raw е нужен пакетът `fisher-py`. "
                             "Инсталирай го с бутона (веднъж), после спри програмата и я пусни "

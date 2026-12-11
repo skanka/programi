@@ -74,7 +74,7 @@
 
 | | Локално (`start.bat`, Windows) | Streamlit Cloud |
 |---|---|---|
-| Thermo `.raw` директно | ✅ (`fisher-py` + .NET Framework) | ✅ (`fisher-py` + Mono от `packages.txt`) |
+| Thermo `.raw` директно | ✅ (`fisher-py` + .NET Framework) | ❌ — качи `.mzML` (msconvert) |
 | Посочване на папка на компютъра | ✅ | ❌ само качване на файлове |
 | Големи файлове | ограничено от RAM на компютъра | ~1 GB RAM за цялото приложение |
 | Достъп от всякъде / споделяне | само на този компютър | ✅ линк |
