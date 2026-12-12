@@ -4,6 +4,7 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import bisect
+import re
 import io
 import itertools
 import os
@@ -863,7 +864,7 @@ def lcms_identify_feature(feat, spec_mz, spec_int, mode, tol_ppm, db, max_conj, 
                     "Грешка (ppm)": abs(best_lib["ppm"]), "Доверие": round(sc, 1),
                     "Ниво на доверие": confidence_label(sc)[0],
                     "Ниво MSI": best_lib["level"].split(" —")[0],
-                    "Основание": "библиотечен спектър" + (" + RT" if best_lib["rt_ok"] else "")})
+                    "Основание": "библиотечен спектър"})
     best_odb = next((h for h in (odb_hits or []) if h["passed"]), None)
     row["Отворена база"] = (f"{best_odb['name'][:40]} · {best_odb['score'] * 100:.0f} % · "
                             f"{best_odb['db']}" if best_odb else ("под прага" if odb_hits else "—"))
@@ -1044,6 +1045,9 @@ def odb_mirror(q_mz, q_int, hit, prec):
         fig.add_trace(go.Scatter(x=[m, m], y=[0, -i], mode="lines", showlegend=False,
                                  line=dict(color="#e8590c" if k in mr else "#ced4da", width=2),
                                  hovertemplate=f"{hit['name'][:30]} {m:.4f}<extra></extra>"))
+    reflib._label_stems(fig, list(qm), list(qi / max(qi.max(), 1e-9) * 100), +1)
+    reflib._label_stems(fig, list(rm), list(-ri / max(ri.max(), 1e-9) * 100), -1)
+    fig.update_yaxes(range=[-118, 118])
     fig.update_layout(height=330, margin=dict(t=30, b=40), template="plotly_white",
                       title=f"горе: пробата · долу: {hit['name'][:60]} ({hit['db']})",
                       xaxis_title="m/z", yaxis_title="√ интензитет (%)")
@@ -1116,6 +1120,58 @@ def show_open_db(precursor_mz, mz_list, int_list, pol, key, allow_analog=True):
     return best, analogs
 
 
+def label_bars(fig, mz, inten, n=25, min_rel=2.0):
+    """Числените m/z стойности над пиковете на спектъра."""
+    mz = list(map(float, mz))
+    inten = list(map(float, inten))
+    idx = reflib.pick_labels(mz, inten, n, min_rel)
+    if idx:
+        fig.add_trace(go.Scatter(x=[mz[k] for k in idx], y=[inten[k] for k in idx], mode="text",
+                                 text=[f"{mz[k]:.4f}" for k in idx], textposition="top center",
+                                 textfont=dict(size=10), showlegend=False, hoverinfo="skip"))
+        fig.update_yaxes(range=[0, max(inten) * 1.12])
+    return fig
+
+
+def peaks_table(mz, inten, prec=None):
+    """Таблица с числените стойности на фрагментите (и загубата от прекурсора)."""
+    d = pd.DataFrame({"m/z": np.round(np.asarray(mz, float), 4),
+                      "Интензитет (%)": np.round(np.asarray(inten, float), 1)})
+    if prec:
+        d["Загуба от прекурсора (Da)"] = np.round(float(prec) - d["m/z"], 4)
+    return d.sort_values("m/z", ascending=False).reset_index(drop=True)
+
+
+# ----------------------------------------------------------------- изключени йони
+def _excl_global():
+    out = []
+    for t in re.split(r"[;,\s]+", str(st.session_state.get("keep_excl_global", "") or "")):
+        try:
+            if t:
+                out.append(float(t))
+        except ValueError:
+            pass
+    return out
+
+
+def _excl_sig():
+    return (tuple(_excl_global()), float(st.session_state.get("keep_excl_ppm", 10.0) or 10.0))
+
+
+def apply_exclusions(mz, inten, extra=()):
+    """Маха йоните, които потребителят е изключил (глобално или за този спектър)."""
+    mz = np.asarray(mz, float)
+    inten = np.asarray(inten, float)
+    ex = list(_excl_global()) + [float(x) for x in extra]
+    if not ex or not len(mz):
+        return mz, inten
+    ppm = float(st.session_state.get("keep_excl_ppm", 10.0) or 10.0)
+    keep = np.ones(len(mz), bool)
+    for x in ex:
+        keep &= np.abs(mz - x) > max(x * ppm / 1e6, 0.0005)
+    return mz[keep], inten[keep]
+
+
 def _mirror(q_mz, q_int, prec, rm, ri, pairs, title):
     qm, qi = sdb.prepare_query(np.asarray(q_mz, float), np.asarray(q_int, float), prec)
     fig = go.Figure()
@@ -1129,6 +1185,9 @@ def _mirror(q_mz, q_int, prec, rm, ri, pairs, title):
         fig.add_trace(go.Scatter(x=[m, m], y=[0, -i], mode="lines", showlegend=False,
                                  line=dict(color="#e8590c" if k in mr else "#ced4da", width=2),
                                  hovertemplate=f"референция {m:.4f}<extra></extra>"))
+    reflib._label_stems(fig, list(qm), list(qi / max(qi.max(), 1e-9) * 100), +1)
+    reflib._label_stems(fig, list(rm), list(-ri / max(ri.max(), 1e-9) * 100), -1)
+    fig.update_yaxes(range=[-118, 118])
     fig.update_layout(height=330, margin=dict(t=30, b=40), template="plotly_white", title=title,
                       xaxis_title="m/z", yaxis_title="√ интензитет (%)")
     return fig
@@ -1250,9 +1309,10 @@ def lib_search(precursor_mz, mz_list, int_list, pol, rt=None):
     """Търсене в референтната библиотека с текущите настройки."""
     if not LIB_ALL:
         return []
+    # Времето на задържане НЕ се използва (различни колони/градиенти в литературата).
     return reflib.search_library(LIB_ALL, float(precursor_mz), [float(x) for x in mz_list],
-                                 [float(x) for x in int_list], pol, id_tolerance_ppm, rt,
-                                 lib_rt_tol, lib_min_cos, 2)
+                                 [float(x) for x in int_list], pol, id_tolerance_ppm, None,
+                                 0.0, lib_min_cos, 2)
 
 
 def show_library_hits(hits, q_mz, q_int, key):
@@ -1353,7 +1413,14 @@ with st.sidebar:
         lib_min_cos = st.slider("Мин. спектрално сходство (cosine)", 0.3, 0.99, 0.7, 0.01,
                                 help="Под този праг съвпадението с референтния спектър не се "
                                      "приема като идентификация.")
-        lib_rt_tol = st.number_input("RT толеранс спрямо библиотеката (мин)", 0.01, 5.0, 0.2, 0.05)
+        st.caption("Времето на задържане (RT) не се използва при идентификацията — само "
+                   "молекулният йон и масспектърът.")
+        st.markdown("**🚫 Изключени йони**")
+        st.text_input("Винаги изключвай тези m/z (замърсители, фон)", key="keep_excl_global",
+                      placeholder="напр. 112.9856; 248.9603",
+                      help="Тези йони се махат от ВСИЧКИ спектри преди идентификацията "
+                           "(и в LC-MS таблицата). За един спектър — избери ги в самия спектър.")
+        st.number_input("толеранс (ppm)", 1.0, 100.0, 10.0, 1.0, key="keep_excl_ppm")
         st.markdown("**🌐 Отворени бази (MassBank / MoNA / GNPS)**")
         use_open_db = st.checkbox("Търси в отворените бази", value=True, key="keep_use_odb",
                                   help="Сравнение на спектъра (cosine) с всички спектри със същия "
@@ -1544,7 +1611,9 @@ def _lcms_process(run, pol, P, blank_run=None, progress_text="", orig_run=None):
                       text=f"{progress_text} пик {k + 1}/{len(feats)}")
     lcms.annotate_relationships(feats, pol, P["ppm"])
     for f in feats:
-        f["lib_hits"] = lib_search(f["mz"], f["spec_mz"], f["spec_int"], pol, rt=f["rt"])
+        _m, _i = apply_exclusions(f["spec_mz"], f["spec_int"])
+        f["spec_mz"], f["spec_int"] = list(_m), list(_i)
+        f["lib_hits"] = lib_search(f["mz"], f["spec_mz"], f["spec_int"], pol)
         f["odb_hits"] = odb_identity(f["mz"], f["spec_mz"], f["spec_int"], pol)
         f["ident"], f["cands"], f["rejected"] = lcms_identify_feature(
             f, f["spec_mz"], f["spec_int"], ionization_mode, id_tolerance_ppm, DB,
@@ -1801,7 +1870,7 @@ if PAGE == "lcms":
                        use_open_db, len(OPEN_DBS), sum(len(d) for d in OPEN_DBS), odb_frag_tol,
                        odb_prec_ppm,
                        ionization_mode, id_tolerance_ppm, max_conjugates, tuple(adduct_list),
-                       len(DB), len(LIB_ALL), lib_min_cos, lib_rt_tol,
+                       len(DB), len(LIB_ALL), lib_min_cos, _excl_sig(),
                        tuple(sorted((k, str(v)) for k, v in P.items())))
             lc_res = st.session_state.get("lc_results")
             have_res = bool(lc_res and lc_res["key"] == res_key)
@@ -1905,10 +1974,14 @@ if PAGE == "lcms":
                         fig_sp = px.bar(sp, x="m/z", y="Rel. Abundance",
                                         title=f"{fsel['spec_src']} — прекурсор {fsel['mz']:.4f}")
                         fig_sp.update_traces(marker_color="#4C78A8", width=1.2)
-                        fig_sp.update_layout(height=300, margin=dict(t=40, b=10),
+                        label_bars(fig_sp, sp["m/z"], sp["Rel. Abundance"], n=15)
+                        fig_sp.update_layout(height=320, margin=dict(t=40, b=10),
                                              template="plotly_dark" if st.session_state.dark_mode
                                              else "plotly_white")
                         st.plotly_chart(fig_sp, **WIDE)
+                        with st.expander("🔢 Числени стойности на фрагментите"):
+                            st.dataframe(peaks_table(sp["m/z"], sp["Rel. Abundance"], fsel["mz"]),
+                                         hide_index=True, **WIDE, height=240)
                     with d2:
                         st.write(f"**RT** {fsel['rt']:.2f} мин ({fsel['rt_start']:.2f}–"
                                  f"{fsel['rt_end']:.2f}) · **височина** {fsel['height']:.3g}")
@@ -2225,6 +2298,22 @@ if PAGE == "spectrum" and spectrum_source is not None:
         # способност на HRMS експорта и прави всички таблици съпоставими.
         df_filtered["m/z"] = df_filtered["m/z"].round(4)
         df_filtered["Rel. Abundance"] = df_filtered["Rel. Abundance"].round(2)
+        # 🚫 изключени йони: глобалните (панел вляво) + избраните за този спектър
+        _ex_store = st.session_state.setdefault("_excluded_ions", {})
+        _ex_key = str(_current_file_id)
+        _all_opts = [f"{m:.4f}" for m in sorted(df_filtered["m/z"].tolist(), reverse=True)]
+        _ex_def = [x for x in _ex_store.get(_ex_key, []) if x in _all_opts]
+        _ex_sel = st.multiselect(
+            "🚫 Изключи йони от този спектър (не участват в идентификацията и сравненията)",
+            _all_opts, default=_ex_def, key=f"excl_{abs(hash(_ex_key)) % 10**9}",
+            help="Напр. фонов/съвместно елуиращ йон или замърсител. Пазят се за този спектър.")
+        _ex_store[_ex_key] = _ex_sel
+        _n_before = len(df_filtered)
+        _m2, _i2 = apply_exclusions(df_filtered["m/z"].values, df_filtered["Rel. Abundance"].values,
+                                    [float(x) for x in _ex_sel])
+        df_filtered = pd.DataFrame({"m/z": _m2, "Rel. Abundance": _i2})
+        if len(df_filtered) < _n_before:
+            st.caption(f"🚫 Изключени {_n_before - len(df_filtered)} йона.")
         if df_filtered.empty:
             st.warning("Няма пикове над избрания праг — намали 'Мин. Rel. Abundance' в панела вляво.")
             st.stop()
@@ -2235,9 +2324,14 @@ if PAGE == "spectrum" and spectrum_source is not None:
                      labels={"Rel. Abundance": "Относителен интензитет (%)", "m/z": "m/z"},
                      title=f"MS Спектър (Филтриран над {min_abundance}%)")
         fig.update_traces(marker_color="#4C78A8", width=1.5)
-        fig.update_layout(xaxis_title="m/z", yaxis_title="Rel. Abundance (%)",
+        label_bars(fig, df_filtered["m/z"], df_filtered["Rel. Abundance"])
+        fig.update_layout(xaxis_title="m/z", yaxis_title="Rel. Abundance (%)", height=460,
                           template="plotly_dark" if st.session_state.dark_mode else "plotly_white")
         st.plotly_chart(fig, **WIDE)
+        with st.expander("🔢 Числени стойности на фрагментите", expanded=True):
+            st.dataframe(peaks_table(df_filtered["m/z"], df_filtered["Rel. Abundance"],
+                                     lcms_spec.get("precursor")),
+                         hide_index=True, **WIDE, height=min(300, 38 + 35 * len(df_filtered)))
 
         # Прекурсорът се избира от падащ списък с ВСИЧКИ йони в спектъра.
         # По подразбиране е най-интензивният (базовият) пик, а не най-високото

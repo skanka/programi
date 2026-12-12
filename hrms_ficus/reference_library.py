@@ -472,9 +472,37 @@ def hits_table(hits):
         "Адукт": h["entry"]["adduct"], "Δ прекурсор (ppm)": h["ppm"],
         "Сходство (cosine)": h["cosine"],
         "Съвпаднали фрагменти": f"{h['n_matched']}/{h['n_ref']}",
-        "RT": ("съвпада" if h["rt_ok"] else "НЕ съвпада" if h["rt_ok"] is False else "—"),
         "Оценка": h["score"], "Ниво": h["level"],
         "Източник": f"{h['entry']['origin']}: {h['entry']['source']}"[:80]} for h in hits])
+
+
+def pick_labels(mz, inten, n=25, min_rel=2.0):
+    """Кои пикове да получат етикет с m/z: най-интензивните, без застъпване."""
+    mz = [float(m) for m in mz]
+    a = [abs(float(i)) for i in inten]
+    if not mz:
+        return []
+    top = max(a) or 1.0
+    span = (max(mz) - min(mz)) or 1.0
+    order = sorted(range(len(mz)), key=lambda k: -a[k])
+    kept = []
+    for k in order:
+        if a[k] < min_rel / 100 * top or len(kept) >= n:
+            break
+        if all(abs(mz[k] - mz[j]) > 0.01 * span for j in kept):
+            kept.append(k)
+    return kept
+
+
+def _label_stems(fig, mz, y, side=1, n=20, color="#212529"):
+    import plotly.graph_objects as go
+    idx = pick_labels(mz, y, n)
+    if not idx:
+        return
+    fig.add_trace(go.Scatter(
+        x=[mz[k] for k in idx], y=[y[k] for k in idx], mode="text",
+        text=[f"{mz[k]:.4f}" for k in idx], textposition="top center" if side > 0 else "bottom center",
+        textfont=dict(size=10, color=color), showlegend=False, hoverinfo="skip"))
 
 
 def mirror_figure(q_mz, q_int, hit, title=""):
@@ -496,6 +524,9 @@ def mirror_figure(q_mz, q_int, hit, title=""):
         fig.add_trace(go.Scatter(x=[m, m], y=[0, -i / rmax * 100], mode="lines",
                                  line=dict(color=col, width=2), showlegend=False,
                                  hovertemplate=f"референтен {m:.4f}<extra></extra>"))
+    _label_stems(fig, [m for m, _ in zip(q_mz, q_int)], [i / qmax * 100 for i in q_int], +1)
+    _label_stems(fig, [m for m, _ in e["fragments"]],
+                 [-i / rmax * 100 for _, i in e["fragments"]], -1)
     fig.add_hline(y=0, line_color="#495057", line_width=1)
     fig.update_layout(
         title=title or f"Измерен (горе) срещу {e['name']} (долу) · cosine {hit['cosine']:.2f} · "
