@@ -1,3 +1,4 @@
 mono_crash*
 .venv/
 __pycache__/
+spectral_db/

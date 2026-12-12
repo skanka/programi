@@ -25,6 +25,7 @@ import theoretical_ms
 import fragmentation as frag
 import lcms_reader as lcms
 import reference_library as reflib
+import spectral_db as sdb
 import github_sync
 import polyphenol_db as _pdb
 import handoff
@@ -802,7 +803,7 @@ def ion_only_rank(precursor_mz, frag_mzs, intensities, mode, tol_ppm, db, pol=No
 
 def lcms_identify_feature(feat, spec_mz, spec_int, mode, tol_ppm, db, max_conj, adducts,
                           ms1_pool=None, is_msms=False, strict=True, lib_hits=None,
-                          ion_only=False):
+                          ion_only=False, odb_hits=None):
     """Идентификация на един хроматографски пик по спектъра му.
     Връща (ред_за_таблицата, DataFrame_с_кандидатите, DataFrame_с_отхвърлените)."""
     pmz = round(float(feat["mz"]), 4)
@@ -862,11 +863,23 @@ def lcms_identify_feature(feat, spec_mz, spec_int, mode, tol_ppm, db, max_conj, 
                     "Ниво на доверие": confidence_label(sc)[0],
                     "Ниво MSI": best_lib["level"].split(" —")[0],
                     "Основание": "библиотечен спектър" + (" + RT" if best_lib["rt_ok"] else "")})
+    best_odb = next((h for h in (odb_hits or []) if h["passed"]), None)
+    row["Отворена база"] = (f"{best_odb['name'][:40]} · {best_odb['score'] * 100:.0f} % · "
+                            f"{best_odb['db']}" if best_odb else ("под прага" if odb_hits else "—"))
+    if best_odb and not best_lib:
+        sc = max(min(float(row["Доверие"] or 0), 60.0) if ion_only else float(row["Доверие"] or 0),
+                 100 * best_odb["score"])
+        row.update({"Най-вероятно съединение": best_odb["name"],
+                    "Формула": best_odb["formula"] or row["Формула"],
+                    "Адукт": best_odb["adduct"] or row["Адукт"],
+                    "Грешка (ppm)": abs(best_odb["ppm"]), "Доверие": round(sc, 1),
+                    "Ниво на доверие": confidence_label(sc)[0], "Ниво MSI": "Ниво 2a",
+                    "Основание": f"спектър от {best_odb['db']} ({best_odb['score'] * 100:.0f} %)"})
     return row, pd.DataFrame(cand_rows), rejected_table(rejected)
 
 
 _LC_FIRST = ["№", "RT (мин)", "m/z", "Най-вероятно съединение", "Формула", "Доверие",
-             "Ниво на доверие", "Ниво MSI", "Основание", "Библиотека", "Адукт", "Грешка (ppm)",
+             "Ниво на доверие", "Ниво MSI", "Основание", "Библиотека", "Отворена база", "Адукт", "Грешка (ppm)",
              "Спектър", "Спектър от", "Проба/бланк", "Бележка"]
 _LC_FMT = {"RT (мин)": "{:.2f}", "m/z": "{:.4f}", "Височина": "{:.2e}", "Площ": "{:.2e}",
            "Доверие": "{:.1f}", "Грешка (ppm)": "{:.2f}", "Обяснен инт. (%)": "{:.1f}"}
@@ -935,6 +948,111 @@ def load_reference_library():
     msp = _cached_msp_library(sig) if sig else []
     user = reflib.entries_from_user_compounds(load_user_compounds())
     return xl, user, msp, warns
+
+
+@st.cache_resource(show_spinner="Зареждане на отворените спектрални бази…")
+def _load_open_dbs(sig):
+    out = []
+    for path, _mt in sig:
+        try:
+            d = sdb.SpecDB.load(path)
+            d.path = path
+            out.append(d)
+        except Exception:
+            pass
+    return out
+
+
+def open_dbs():
+    return _load_open_dbs(tuple((p, os.path.getmtime(p)) for p in sdb.list_dbs()))
+
+
+def odb_identity(precursor_mz, mz_list, int_list, pol):
+    if not (use_open_db and OPEN_DBS):
+        return []
+    return sdb.identity_search(OPEN_DBS, np.asarray(mz_list, float), np.asarray(int_list, float),
+                               float(precursor_mz), -1 if pol == "-" else 1,
+                               prec_ppm=id_tolerance_ppm, frag_tol=odb_frag_tol,
+                               min_score=lib_min_cos)
+
+
+def odb_analog(precursor_mz, mz_list, int_list, pol):
+    if not (use_open_db and use_analog and OPEN_DBS):
+        return []
+    return sdb.analog_search(OPEN_DBS, np.asarray(mz_list, float), np.asarray(int_list, float),
+                             float(precursor_mz), -1 if pol == "-" else 1,
+                             frag_tol=odb_frag_tol, min_score=lib_min_cos,
+                             prec_ppm=id_tolerance_ppm)
+
+
+def odb_table(hits):
+    return pd.DataFrame([{
+        "Съединение": h["name"], "Формула": h["formula"] or "—", "Адукт": h["adduct"] or "—",
+        "Съвпадение (%)": round(100 * h["score"], 1),
+        "Фрагменти": f"{h['n_matched']}/{h['n_query']}",
+        **({"Δ (Da)": h["delta"], "Тълкуване на Δ": (h["explain"][0]["text"] if h.get("explain") else "неизвестна"),
+            "Предполагаема формула": (h["explain"][0]["formula"] if h.get("explain") else "") or "—"}
+           if h["kind"] == "analog" else {"Δ прекурсор (ppm)": h["ppm"]}),
+        "Приет": "✔" if h["passed"] else "",
+        "База": f"{h['db']} {h['id']}", "Уред": h["instr"] or "—"} for h in hits])
+
+
+def odb_mirror(q_mz, q_int, hit, prec):
+    rm, ri = sdb.ref_spectrum(OPEN_DBS, hit)
+    qm, qi = sdb.prepare_query(np.asarray(q_mz, float), np.asarray(q_int, float), prec)
+    fig = go.Figure()
+    mq = {a for a, _ in hit["pairs"]}
+    mr = {b for _, b in hit["pairs"]}
+    for k, (m, i) in enumerate(zip(qm, qi / max(qi.max(), 1e-9) * 100)):
+        fig.add_trace(go.Scatter(x=[m, m], y=[0, i], mode="lines", showlegend=False,
+                                 line=dict(color="#1c4fa1" if k in mq else "#adb5bd", width=2),
+                                 hovertemplate=f"проба {m:.4f}<extra></extra>"))
+    for k, (m, i) in enumerate(zip(rm, ri / max(ri.max(), 1e-9) * 100)):
+        fig.add_trace(go.Scatter(x=[m, m], y=[0, -i], mode="lines", showlegend=False,
+                                 line=dict(color="#e8590c" if k in mr else "#ced4da", width=2),
+                                 hovertemplate=f"{hit['name'][:30]} {m:.4f}<extra></extra>"))
+    fig.update_layout(height=330, margin=dict(t=30, b=40), template="plotly_white",
+                      title=f"горе: пробата · долу: {hit['name'][:60]} ({hit['db']})",
+                      xaxis_title="m/z", yaxis_title="√ интензитет (%)")
+    return fig
+
+
+def show_open_db(precursor_mz, mz_list, int_list, pol, key):
+    """Секция „Отворени бази“: идентично търсене, а ако няма съвпадение — аналози.
+    Връща (най-добро идентично приeто съвпадение или None, списък аналози)."""
+    if not use_open_db:
+        return None, []
+    if not OPEN_DBS:
+        st.caption("🌐 Няма заредена отворена база (MassBank / MoNA / GNPS) — изтегли или внеси "
+                   "от **📚 Библиотека → 🌐 Отворени бази**.")
+        return None, []
+    st.markdown("#### 🌐 Отворени спектрални бази ("
+                + ", ".join(f"{d.name}: {len(d):,}".replace(",", " ") for d in OPEN_DBS) + " спектъра)")
+    ids = odb_identity(precursor_mz, mz_list, int_list, pol)
+    best = next((h for h in ids if h["passed"]), None)
+    analogs = []
+    if best:
+        st.success("✅ " + sdb.describe(best))
+    else:
+        if ids:
+            st.caption(f"Спектри със същия прекурсор: {len(ids)}, но никой не надхвърля "
+                       f"{lib_min_cos * 100:.0f} % съвпадение.")
+        else:
+            st.caption("Няма спектър със същия прекурсор в отворените бази.")
+        analogs = odb_analog(precursor_mz, mz_list, int_list, pol)
+        ok = [h for h in analogs if h["passed"]]
+        if ok:
+            st.info("🔀 " + sdb.describe(ok[0]))
+        elif use_analog:
+            st.caption("Няма и структурен аналог над прага (modified cosine).")
+    shown = ids if ids else analogs
+    if shown:
+        st.dataframe(odb_table(shown), **WIDE, hide_index=True)
+        opts = [f"{i + 1}. {h['name'][:60]} · {h['score'] * 100:.0f} %" for i, h in enumerate(shown)]
+        pick = st.selectbox("Огледален спектър:", opts, key=f"odb_pick_{key}")
+        st.plotly_chart(odb_mirror(mz_list, int_list, shown[opts.index(pick)], precursor_mz),
+                        **WIDE, key=f"odb_fig_{key}")
+    return best, analogs
 
 
 def lib_search(precursor_mz, mz_list, int_list, pol, rt=None):
@@ -1045,6 +1163,16 @@ with st.sidebar:
                                 help="Под този праг съвпадението с референтния спектър не се "
                                      "приема като идентификация.")
         lib_rt_tol = st.number_input("RT толеранс спрямо библиотеката (мин)", 0.01, 5.0, 0.2, 0.05)
+        st.markdown("**🌐 Отворени бази (MassBank / MoNA / GNPS)**")
+        use_open_db = st.checkbox("Търси в отворените бази", value=True, key="keep_use_odb",
+                                  help="Сравнение на спектъра (cosine) с всички спектри със същия "
+                                       "прекурсор в изтеглените/внесените бази.")
+        use_analog = st.checkbox("Ако няма съвпадение — търси структурни аналози", value=True,
+                                 key="keep_use_analog",
+                                 help="Modified cosine: сходна фрагментация при прекурсор, "
+                                      "изместен с Δ; Δ се тълкува (CH2, O, хексоза, …).")
+        odb_frag_tol = st.number_input("Толеранс на фрагментите (Da)", 0.001, 0.1, 0.01, 0.001,
+                                       format="%.3f", key="keep_odb_tol")
 
     with st.expander("🧮 Формули, фрагменти, загуби", expanded=False):
         tolerance_ppm = st.number_input("Толеранс формули (ppm)", min_value=0.1, max_value=50.0,
@@ -1077,6 +1205,7 @@ DB_BASE = get_full_database(include_gcms=include_gcms, parts=parts_filter or Non
 DB_ALL = get_full_database()
 LIB_XL, LIB_USER, LIB_MSP, LIB_WARNS = load_reference_library()
 LIB_ALL = LIB_XL + LIB_USER + LIB_MSP
+OPEN_DBS = open_dbs()
 # Съединенията от Excel библиотеката (с формула) влизат и в базата за търсене по маса,
 # а референтните им фрагменти стават диагностични йони. Добавените от програмата
 # съединения вече носят спектрите си.
@@ -1215,11 +1344,12 @@ def _lcms_process(run, pol, P, blank_run=None, progress_text="", orig_run=None):
     lcms.annotate_relationships(feats, pol, P["ppm"])
     for f in feats:
         f["lib_hits"] = lib_search(f["mz"], f["spec_mz"], f["spec_int"], pol, rt=f["rt"])
+        f["odb_hits"] = odb_identity(f["mz"], f["spec_mz"], f["spec_int"], pol)
         f["ident"], f["cands"], f["rejected"] = lcms_identify_feature(
             f, f["spec_mz"], f["spec_int"], ionization_mode, id_tolerance_ppm, DB,
             max_conjugates, adduct_list, ms1_pool=f["ms1_pool"],
             is_msms=f["spec_src"].startswith("MS2"), strict=strict_id, lib_hits=f["lib_hits"],
-            ion_only=LIB_ION)
+            ion_only=LIB_ION, odb_hits=f["odb_hits"])
     prog.empty()
     feats.sort(key=lambda d: d["rt"])
     return feats
@@ -1467,6 +1597,7 @@ if PAGE == "lcms":
 
             res_key = (run.path, run.n_scans, getattr(blank_run, "path", None), view_pol,
                        bool(run_view is not run), strict_id, LIB_ION,
+                       use_open_db, len(OPEN_DBS), sum(len(d) for d in OPEN_DBS), odb_frag_tol,
                        ionization_mode, id_tolerance_ppm, max_conjugates, tuple(adduct_list),
                        len(DB), len(LIB_ALL), lib_min_cos, lib_rt_tol,
                        tuple(sorted((k, str(v)) for k, v in P.items())))
@@ -2056,7 +2187,20 @@ if PAGE == "spectrum" and spectrum_source is not None:
                                        df_filtered["Rel. Abundance"].tolist(), polarity_sign,
                                        rt=lcms_spec.get("rt"))
                 _lib_best = next((h for h in (_lib_hits or []) if h["passed"]), None)
+                if _lib_hits:
+                    st.markdown("#### 📗 Референтна библиотека")
+                    show_library_hits(_lib_hits, df_filtered["m/z"].tolist(),
+                                      df_filtered["Rel. Abundance"].tolist(), key="spec_lib_mirror")
+                elif LIB_ALL:
+                    st.caption("📗 В референтната библиотека няма спектър с този прекурсор.")
+                _odb_best, _odb_an = (None, [])
+                if not _lib_best:
+                    _odb_best, _odb_an = show_open_db(precursor_mz, df_filtered["m/z"].tolist(),
+                                                      df_filtered["Rel. Abundance"].tolist(),
+                                                      polarity_sign, "spec")
+                _any_best = _lib_best or _odb_best
                 if LIB_ION:
+                    st.markdown("#### 🏁 Резултат")
                     if _lib_best:
                         _e = _lib_best["entry"]
                         st.success(
@@ -2065,17 +2209,20 @@ if PAGE == "spectrum" and spectrum_source is not None:
                             f"съвпада с библиотечния (cosine {_lib_best['cosine']:.2f}, "
                             f"{_lib_best['n_matched']}/{_lib_best['n_ref']} фрагмента). "
                             f"{_lib_best['level']}. Източник: {_e['source'] or '—'}")
+                    elif _odb_best:
+                        st.success(f"✅ **{_odb_best['name']}** "
+                                   f"({_odb_best['formula'] or '—'}) — съвпадение "
+                                   f"{_odb_best['score'] * 100:.0f} % със спектъра от "
+                                   f"{_odb_best['db']} ({_odb_best['ppm']:+.2f} ppm). Ниво 2a.")
                     else:
-                        st.info("📗 В библиотеката няма спектър, който да съвпада едновременно по "
-                                "молекулен йон и фрагменти — кандидатите по-долу са **само по "
-                                "молекулния йон** (точна маса, Ниво 3).")
-                if _lib_hits:
-                    st.markdown("#### 📗 Референтна библиотека")
-                    show_library_hits(_lib_hits, df_filtered["m/z"].tolist(),
-                                      df_filtered["Rel. Abundance"].tolist(), key="spec_lib_mirror")
+                        _an_ok = [h for h in _odb_an if h["passed"]]
+                        st.info("📗 Нито в локалната библиотека, нито в отворените бази има спектър, "
+                                "който да съвпада по молекулен йон и фрагменти — кандидатите по-долу "
+                                "са **само по молекулния йон** (точна маса, Ниво 3)."
+                                + (f" Най-близкият структурен аналог: **{_an_ok[0]['name']}** "
+                                   f"(виж горе)." if _an_ok else ""))
+                elif _lib_hits:
                     st.markdown("#### 🧩 Идентификация по база + фрагментационни правила")
-                elif LIB_ALL:
-                    st.caption("📗 В референтната библиотека няма спектър с този прекурсор.")
                 _is_msms = (spectrum_source == "lcms"
                             and str(lcms_spec.get("source", "")).startswith("MS2"))
                 _pool = df_filtered["m/z"].tolist()
@@ -2083,7 +2230,7 @@ if PAGE == "spectrum" and spectrum_source is not None:
                     _pool += list(lcms_spec["ms1_pool"])
                 if LIB_ION:
                     st.markdown("#### 🎯 Кандидати само по молекулния йон"
-                                + (" (за сравнение)" if _lib_best else ""))
+                                + (" (за сравнение)" if _any_best else ""))
                     _kept, id_rejected = ion_only_rank(
                         precursor_mz, fragment_mzs, peak_intensities, ionization_mode,
                         id_tolerance_ppm, DB)
@@ -2219,8 +2366,8 @@ if PAGE == "spectrum" and spectrum_source is not None:
                                "идентификация.")
 
                     top = id_df.iloc[0]
-                    if LIB_ION and _lib_best:
-                        st.caption("Идентификацията е по библиотеката (горе). Таблицата показва "
+                    if LIB_ION and _any_best:
+                        st.caption("Идентификацията е по спектралната библиотека (горе). Таблицата показва "
                                    "всички съединения със същия молекулен йон — за сравнение.")
                     elif LIB_ION:
                         st.success(f"🎯 Кандидат по молекулния йон: **{top['Съединение']}** "
@@ -2528,8 +2675,93 @@ if PAGE == "spectrum":
 # РАБОТНО МЯСТО: БАЗА И БИБЛИОТЕКА
 # ==========================================================
 if PAGE == "library":
-    t_db, t_add, t_lib = st.tabs(["📚 База данни", "➕ Добави съединение (+ референтен спектър)",
-                                  "📗 Референтна библиотека (Excel / MSP)"])
+    t_db, t_add, t_lib, t_odb = st.tabs(["📚 База данни", "➕ Добави съединение (+ референтен спектър)",
+                                         "📗 Референтна библиотека (Excel / MSP)",
+                                         "🌐 Отворени бази (MassBank / MoNA / GNPS)"])
+    with t_odb:
+        st.caption("Отворените бази съдържат десетки хиляди експериментални MS/MS спектри. "
+                   "Сравнението със спектъра ти е чиста математика (cosine / modified cosine) — "
+                   "без изкуствен интелект и без ключове. Базите се пазят компактно в папка "
+                   "`spectral_db` и се зареждат за секунди.")
+        if OPEN_DBS:
+            st.dataframe(pd.DataFrame([{
+                "База": d.name, "Спектри": len(d),
+                "Отрицателни": int((d.pol == -1).sum()), "Положителни": int((d.pol == 1).sum()),
+                "Фрагменти (общо)": len(d.mz)} for d in OPEN_DBS]), **WIDE, hide_index=True)
+        else:
+            st.info("Още няма заредена отворена база.")
+        o1, o2 = st.columns(2)
+        with o1:
+            st.markdown("**⬇️ MassBank (Европа/Япония), ~140 MB, ~100 000 спектъра**")
+            st.caption("Изтегля се последната версия от GitHub (MassBank-data, NIST .msp) и се "
+                       "превръща в компактна база (~15 MB). Лиценз: CC BY / CC BY-SA и др. — "
+                       "при публикуване цитирай MassBank и записа (DB#).")
+            if IS_CLOUD:
+                st.caption("ℹ️ В облака базата се пази до рестартиране на приложението.")
+            if st.button("⬇️ Изтегли / обнови MassBank", key="odb_dl_massbank"):
+                bar = st.progress(0.0, text="Изтегляне…")
+
+                def _pg(stage, n, total):
+                    if stage == "download":
+                        bar.progress(min(1.0, n / total) if total else 0.0,
+                                     text=f"Изтегляне… {n / 1e6:.0f} / {total / 1e6:.0f} MB")
+                    else:
+                        bar.progress(1.0, text=f"Обработка… {n:,} спектъра".replace(",", " "))
+                try:
+                    _db, _path = sdb.download_massbank(_pg)
+                    bar.empty()
+                    _load_open_dbs.clear()
+                    st.success(f"MassBank е заредена: {len(_db):,} спектъра.".replace(",", " "))
+                    st.rerun()
+                except Exception as e:
+                    bar.empty()
+                    st.error(f"Неуспешно изтегляне: {e}. Може да го изтеглиш ръчно от "
+                             f"{sdb.MASSBANK_URL} и да го внесеш вдясно.")
+        with o2:
+            st.markdown("**📥 Внеси файл (MoNA, GNPS, MassBank, MS-DIAL…)**")
+            st.caption("Формати: .msp (NIST/RIKEN), .mgf (GNPS), .json (MoNA / GNPS), също и .gz. "
+                       "MoNA: mona.mass.bank.us → Downloads (напр. „LC-MS/MS Negative Mode“); "
+                       "GNPS: external.gnps2.org/gnpslibrary (ALL_GNPS…mgf).")
+            _odb_name = st.text_input("Име на базата", value="", key="odb_name",
+                                      placeholder="напр. MoNA-neg, GNPS")
+            _odb_up = st.file_uploader("Файл със спектри", type=["msp", "mgf", "json", "gz"],
+                                       key="odb_upload")
+            _odb_path = ""
+            if not IS_CLOUD:
+                _odb_path = st.text_input("…или път до голям файл на диска (без ограничение)",
+                                          key="odb_path", placeholder=r"D:\Bazi\MoNA-export-LC-MS-MS_Negative_Mode.msp")
+            if st.button("📥 Внеси", key="odb_import", disabled=not (_odb_up or _odb_path)):
+                with st.spinner("Обработка на спектрите…"):
+                    try:
+                        if _odb_up is not None:
+                            _db, _ = sdb.import_file(_odb_up.getvalue(), _odb_up.name,
+                                                     _odb_name or None)
+                        else:
+                            _db, _ = sdb.import_file(_odb_path.strip().strip('"'),
+                                                     os.path.basename(_odb_path.strip().strip('"')),
+                                                     _odb_name or None)
+                        _load_open_dbs.clear()
+                        st.success(f"Внесени {len(_db):,} спектъра в „{_db.name}“.".replace(",", " "))
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Файлът не може да бъде прочетен: {e}")
+        if OPEN_DBS:
+            _del = st.selectbox("Премахни база", ["—"] + [d.name for d in OPEN_DBS], key="odb_del")
+            if _del != "—" and st.button(f"🗑 Премахни „{_del}“", key="odb_del_btn"):
+                for _d in OPEN_DBS:
+                    if _d.name == _del and getattr(_d, "path", None) and os.path.exists(_d.path):
+                        os.remove(_d.path)
+                _load_open_dbs.clear()
+                st.rerun()
+        st.markdown("**Как се сравнява**")
+        st.markdown(
+            "- **Идентично търсене:** спектрите със същия прекурсор (± ppm) → cosine на "
+            "√интензитетите → „Съвпадение 87 % със спектъра на X“.\n"
+            "- **Структурни аналози (modified cosine):** ако няма съвпадение, се търсят спектри, "
+            "чиито фрагменти съвпадат директно ИЛИ изместени с Δ = разликата на прекурсорите. "
+            "Δ се тълкува: +14.0157 CH2 (метилиране), +15.9949 O, +162.0528 хексоза, "
+            "+146.0579 рамноза, +86.0004 малонил, +162.0317 кафеоил и др. → „Това съединение го "
+            "няма, но 90 % от фрагментите съвпадат с X + CH2“.")
     with t_db:
         st.caption("Пълният фитохимичен профил на Ficus carica от обединения литературен преглед "
                    "(листа, плод, латекс) плюс класическата база от полифеноли. За всяко съединение "
