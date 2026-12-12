@@ -1,0 +1,15 @@
+# Задължителни за HRMS анализатора и Фрагментното студио
+streamlit>=1.32
+pandas>=2.0
+numpy>=1.24
+scipy>=1.10
+plotly>=5.18
+openpyxl>=3.1
+xlsxwriter>=3.0
+pyteomics>=4.6
+psims>=1.2
+lxml>=4.9
+rdkit>=2023.9
+streamlit-ketcher>=0.0.1
+# Собствен прозорец (без браузър)
+pywebview>=5.0
