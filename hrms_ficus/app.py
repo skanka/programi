@@ -26,6 +26,7 @@ import fragmentation as frag
 import lcms_reader as lcms
 import reference_library as reflib
 import spectral_db as sdb
+import pubchem_ms
 import github_sync
 import polyphenol_db as _pdb
 import handoff
@@ -1115,6 +1116,136 @@ def show_open_db(precursor_mz, mz_list, int_list, pol, key, allow_analog=True):
     return best, analogs
 
 
+def _mirror(q_mz, q_int, prec, rm, ri, pairs, title):
+    qm, qi = sdb.prepare_query(np.asarray(q_mz, float), np.asarray(q_int, float), prec)
+    fig = go.Figure()
+    mq = {a for a, _ in pairs}
+    mr = {b for _, b in pairs}
+    for k, (m, i) in enumerate(zip(qm, qi / max(qi.max(), 1e-9) * 100)):
+        fig.add_trace(go.Scatter(x=[m, m], y=[0, i], mode="lines", showlegend=False,
+                                 line=dict(color="#1c4fa1" if k in mq else "#adb5bd", width=2),
+                                 hovertemplate=f"проба {m:.4f}<extra></extra>"))
+    for k, (m, i) in enumerate(zip(rm, ri / max(ri.max(), 1e-9) * 100)):
+        fig.add_trace(go.Scatter(x=[m, m], y=[0, -i], mode="lines", showlegend=False,
+                                 line=dict(color="#e8590c" if k in mr else "#ced4da", width=2),
+                                 hovertemplate=f"референция {m:.4f}<extra></extra>"))
+    fig.update_layout(height=330, margin=dict(t=30, b=40), template="plotly_white", title=title,
+                      xaxis_title="m/z", yaxis_title="√ интензитет (%)")
+    return fig
+
+
+@st.cache_data(show_spinner=False, ttl=7 * 24 * 3600)
+def _pc_cid(name, inchikey):
+    return pubchem_ms.cid_for(name, inchikey)
+
+
+@st.cache_data(show_spinner=False, ttl=7 * 24 * 3600)
+def _pc_spectra(cid):
+    return pubchem_ms.spectra_for(cid)
+
+
+def _pubchem_candidates(precursor_mz, odb_hits):
+    """Стъпка 1: само съединения, чийто молекулен йон съвпада (≤ odb_prec_ppm)."""
+    out, seen = [], set()
+    for h in odb_hits or []:
+        if h.get("inchikey") and abs(h["ppm"]) <= odb_prec_ppm:
+            k = h["inchikey"][:14]
+            if k not in seen:
+                seen.add(k)
+                out.append({"name": h["name"], "inchikey": h["inchikey"], "formula": h["formula"],
+                            "ppm": h["ppm"], "from": h["db"]})
+    kept, _ = ion_only_rank(precursor_mz, [], {}, ionization_mode, odb_prec_ppm, DB)
+    for _sc, _su, m, _an in kept:
+        key = (m.get("name") or "").lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"name": m["name"], "inchikey": "", "formula": m["formula"],
+                    "ppm": m["error_ppm"], "from": "база Ficus/библиотека"})
+    return out[:10]
+
+
+def show_pubchem(precursor_mz, mz_list, int_list, pol, key, odb_hits=None):
+    st.markdown("#### 🧪 PubChem")
+    cands = _pubchem_candidates(precursor_mz, odb_hits)
+    if not cands:
+        st.caption(f"Няма съединение с молекулен йон в рамките на {odb_prec_ppm:g} ppm — "
+                   f"няма какво да се търси в PubChem.")
+        return None
+    st.caption(f"Стъпка 1 — молекулен йон ± {odb_prec_ppm:g} ppm: "
+               + ", ".join(c["name"][:40] for c in cands)
+               + ". Стъпка 2 — техните MS/MS спектри в PubChem (онлайн).")
+    sig = (round(float(precursor_mz), 4), tuple(np.round(np.asarray(mz_list, float), 3)), pol,
+           odb_prec_ppm, odb_frag_tol, lib_min_cos, tuple(c["name"] for c in cands))
+    store = st.session_state.setdefault("_pc_results", {})
+    run = use_pubchem_auto or st.button("🔎 Сравни с PubChem", key=f"pc_btn_{key}")
+    if run and sig not in store:
+        rows, err = [], None
+        bar = st.progress(0.0, text="PubChem…")
+        for k, c in enumerate(cands):
+            bar.progress(k / len(cands), text=f"PubChem: {c['name'][:40]}…")
+            try:
+                cid = _pc_cid(c["name"], c["inchikey"])
+                if not cid:
+                    rows.append({**c, "cid": None, "res": []})
+                    continue
+                res = pubchem_ms.compare(_pc_spectra(cid), mz_list, int_list,
+                                         float(precursor_mz), pol, odb_prec_ppm, odb_frag_tol,
+                                         lib_min_cos)
+                rows.append({**c, "cid": cid, "res": res})
+            except pubchem_ms.PubChemError as e:
+                err = str(e)
+                break
+        bar.empty()
+        if err:
+            st.error(f"{err}. Провери интернет връзката (в облака/локално).")
+            return None
+        store[sig] = rows
+    rows = store.get(sig)
+    if rows is None:
+        return None
+    flat = [(r, s) for r in rows for s in r["res"]]
+    flat.sort(key=lambda t: (-t[1]["passed"], -t[1]["score"]))
+    best = next(((r, s) for r, s in flat if s["passed"]), None)
+    if best:
+        r, s = best
+        st.success(f"✅ PubChem: молекулният йон съвпада ({r['ppm']:+.2f} ppm) и масспектърът "
+                   f"съвпада {s['score'] * 100:.0f} % със спектъра на **{r['name']}** "
+                   f"(CID {r['cid']}, източник {s['source'] or '—'}; {s['n_matched']}/{s['n_ref']} "
+                   f"фрагмента)." + (" ⚠️ Спектърът в PubChem е с номинални маси (±0.5 Da) — "
+                                      "по-слабо доказателство." if s["nominal"] else ""))
+    elif flat:
+        st.warning("Кандидатите имат спектри в PubChem, но никой не съвпада над "
+                   f"{lib_min_cos * 100:.0f} %.")
+    no_spec = [r["name"] for r in rows if r["cid"] and not r["res"]]
+    no_cid = [r["name"] for r in rows if not r["cid"]]
+    if no_spec:
+        st.caption("В PubChem няма подходящ MS/MS спектър (полярност/прекурсор) за: "
+                   + ", ".join(n[:40] for n in no_spec))
+    if no_cid:
+        st.caption("Не са намерени в PubChem по име: " + ", ".join(n[:40] for n in no_cid))
+    if flat:
+        df = pd.DataFrame([{
+            "Кандидат": r["name"], "CID": r["cid"], "Молекулен йон (ppm)": r["ppm"],
+            "Съвпадение (%)": round(100 * s["score"], 1),
+            "Фрагменти": f"{s['n_matched']}/{s['n_ref']}",
+            "Точност": "номинална (±0.5 Da)" if s["nominal"] else "точна маса",
+            "Прекурсор в записа": s["prec_note"], "Източник": s["source"] or "—",
+            "Уред": s["instrument"] or "—", "Приет": "✔" if s["passed"] else "",
+            "PubChem": f"https://pubchem.ncbi.nlm.nih.gov/compound/{r['cid']}"} for r, s in flat[:20]])
+        st.dataframe(df, **WIDE, hide_index=True, column_config={
+            "PubChem": st.column_config.LinkColumn("PubChem", display_text="отвори")})
+        opts = [f"{i + 1}. {r['name'][:50]} · {s['source']} · {s['score'] * 100:.0f} %"
+                for i, (r, s) in enumerate(flat[:20])]
+        pick = st.selectbox("Огледален спектър (PubChem):", opts, key=f"pc_pick_{key}")
+        r, s = flat[opts.index(pick)]
+        st.plotly_chart(_mirror(mz_list, int_list, precursor_mz, s["ref_mz"], s["ref_it"],
+                                s["pairs"], f"горе: пробата · долу: {r['name'][:50]} "
+                                            f"(PubChem, {s['source']})"),
+                        **WIDE, key=f"pc_fig_{key}")
+    return best
+
+
 def lib_search(precursor_mz, mz_list, int_list, pol, rt=None):
     """Търсене в референтната библиотека с текущите настройки."""
     if not LIB_ALL:
@@ -1236,6 +1367,11 @@ with st.sidebar:
             help="Основно правило: от базата се вземат САМО спектрите, чийто молекулен йон "
                  "(прекурсор) се различава от твоя с не повече от толкова ppm. Едва след това "
                  "се сравнява масспектърът (фрагментите).")
+        use_pubchem_auto = st.checkbox(
+            "🧪 Сравнявай автоматично и с PubChem (онлайн, по-бавно)", value=False,
+            key="keep_pc_auto",
+            help="За съединенията, чийто молекулен йон съвпада, се изтеглят MS/MS спектрите "
+                 "им от PubChem (NIST, HMDB, MoNA…) и се сравняват. Без отметката — с бутон.")
         odb_frag_tol = st.number_input("2) Фрагменти — толеранс (Da)", 0.001, 0.1, 0.01, 0.001,
                                        format="%.3f", key="keep_odb_tol")
 
@@ -2266,7 +2402,13 @@ if PAGE == "spectrum" and spectrum_source is not None:
                                                   df_filtered["Rel. Abundance"].tolist(),
                                                   polarity_sign, "spec",
                                                   allow_analog=not _lib_best)
-                _any_best = _lib_best or _odb_best
+                _pc_best = show_pubchem(precursor_mz, df_filtered["m/z"].tolist(),
+                                        df_filtered["Rel. Abundance"].tolist(), polarity_sign,
+                                        "spec", odb_identity(precursor_mz,
+                                                             df_filtered["m/z"].tolist(),
+                                                             df_filtered["Rel. Abundance"].tolist(),
+                                                             polarity_sign))
+                _any_best = _lib_best or _odb_best or _pc_best
                 if LIB_ION:
                     st.markdown("#### 🏁 Резултат")
                     if _lib_best:
@@ -2282,6 +2424,12 @@ if PAGE == "spectrum" and spectrum_source is not None:
                                    f"({_odb_best['formula'] or '—'}) — съвпадение "
                                    f"{_odb_best['score'] * 100:.0f} % със спектъра от "
                                    f"{_odb_best['db']} ({_odb_best['ppm']:+.2f} ppm). Ниво 2a.")
+                    elif _pc_best:
+                        st.success(f"✅ **{_pc_best[0]['name']}** — молекулният йон и спектърът "
+                                   f"съвпадат с PubChem (CID {_pc_best[0]['cid']}, "
+                                   f"{_pc_best[1]['score'] * 100:.0f} %). Ниво 2a"
+                                   + (" (номинален референтен спектър — по-слабо)."
+                                      if _pc_best[1]["nominal"] else "."))
                     else:
                         _an_ok = [h for h in _odb_an if h["passed"]]
                         st.info("📗 Нито в локалната библиотека, нито в отворените бази има спектър, "
