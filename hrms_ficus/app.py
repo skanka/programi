@@ -770,8 +770,39 @@ def rank_candidates(precursor_mz, frag_mzs, intensities, mode, tol_ppm, db,
     return filter_candidates(out, precursor_mz, pool, tol_ppm, is_msms, strict)
 
 
+def main_adducts_for(mode):
+    """Молекулният йон за режима: [M−H]⁻, [M+H]⁺ (и преформираните катиони) или M+• (EI)."""
+    if mode in NEGATIVE_MODES:
+        return ["[M-H]-"]
+    if str(mode).startswith("M ("):
+        return ["M+• (EI)"]
+    return ["[M+H]+"]
+
+
+ION_ONLY_LEVEL = "Ниво 3 — само молекулен йон (точна маса)"
+
+
+def ion_only_rank(precursor_mz, frag_mzs, intensities, mode, tol_ppm, db, pol=None):
+    """Кандидати САМО по молекулния йон: основният адукт, без хипотетични конюгати и без
+    филтриране по фрагментите. Подредени по грешката в ppm (фрагментите само подреждат
+    изомерите с еднаква маса). Изключват се само невъзможните за ESI (без хетероатом)."""
+    ranked, _ = rank_candidates(precursor_mz, frag_mzs, intensities, mode, tol_ppm, db, 0,
+                                main_adducts_for(mode), strict=False, pol=pol)
+    kept = []
+    for item in ranked:
+        m = item[2]
+        cnt = dict(parse_formula(m["formula"]))
+        if (m.get("adduct") != "M+• (EI)" and not m.get("adduct_included")
+                and sum(cnt.get(e, 0) for e in ("O", "N", "S", "P")) == 0):
+            continue
+        kept.append(item)
+    kept.sort(key=lambda t: (t[2]["error_ppm"], -t[0]))
+    return kept, []
+
+
 def lcms_identify_feature(feat, spec_mz, spec_int, mode, tol_ppm, db, max_conj, adducts,
-                          ms1_pool=None, is_msms=False, strict=True, lib_hits=None):
+                          ms1_pool=None, is_msms=False, strict=True, lib_hits=None,
+                          ion_only=False):
     """Идентификация на един хроматографски пик по спектъра му.
     Връща (ред_за_таблицата, DataFrame_с_кандидатите, DataFrame_с_отхвърлените)."""
     pmz = round(float(feat["mz"]), 4)
@@ -779,8 +810,11 @@ def lcms_identify_feature(feat, spec_mz, spec_int, mode, tol_ppm, db, max_conj, 
     ints = {m: float(v) for m, v in zip(mz4, spec_int)}
     frag_mzs = [m for m in mz4 if abs(m - pmz) > 1e-6]
     pool = list(frag_mzs) + [float(x) for x in (ms1_pool if ms1_pool is not None else [])]
-    ranked, rejected = rank_candidates(pmz, frag_mzs, ints, mode, tol_ppm, db, max_conj,
-                                       adducts, pool=pool, is_msms=is_msms, strict=strict)
+    if ion_only:
+        ranked, rejected = ion_only_rank(pmz, frag_mzs, ints, mode, tol_ppm, db)
+    else:
+        ranked, rejected = rank_candidates(pmz, frag_mzs, ints, mode, tol_ppm, db, max_conj,
+                                           adducts, pool=pool, is_msms=is_msms, strict=strict)
     row = {"Най-вероятно съединение": "—", "Формула": "—", "Адукт": "—",
            "Грешка (ppm)": None, "Диагн. йони": 0, "Обяснен инт. (%)": 0.0,
            "Доверие": 0.0, "Ниво на доверие": "—", "Ниво MSI": "—",
@@ -794,7 +828,8 @@ def lcms_identify_feature(feat, spec_mz, spec_int, mode, tol_ppm, db, max_conj, 
             "Грешка (ppm)": m["error_ppm"], "Диагн. йони": summ["n_diagnostic"],
             "Обяснени пикове": f"{summ['n_peaks'] - summ['n_unexplained']}/{summ['n_peaks']}",
             "Обяснен инт. (%)": round(100 * summ["explained_intensity_frac"], 1),
-            "Доверие": round(sc, 1), "Ниво MSI": identification_level(summ, sc)[0],
+            "Доверие": round(sc, 1),
+            "Ниво MSI": ION_ONLY_LEVEL if ion_only else identification_level(summ, sc)[0],
             "Цитати": "; ".join(m.get("refs", []))[:100] or "—"})
     if ranked:
         sc, summ, m, _a = ranked[0]
@@ -810,6 +845,10 @@ def lcms_identify_feature(feat, spec_mz, spec_int, mode, tol_ppm, db, max_conj, 
             "Изомери със същата формула": ", ".join(dict.fromkeys(same))[:150],
             "Кандидати": len(ranked)})
     row["Основание"] = "правила + фрагментация" if ranked else "—"
+    if ion_only and ranked:
+        sc0 = min(float(row["Доверие"] or 0), 60.0)
+        row.update({"Основание": "само молекулен йон (точна маса)", "Доверие": round(sc0, 1),
+                    "Ниво на доверие": confidence_label(sc0)[0], "Ниво MSI": "Ниво 3"})
     best_lib = next((h for h in (lib_hits or []) if h["passed"]), None)
     row["Библиотека"] = (f"{best_lib['entry']['name'][:40]} · cos {best_lib['cosine']:.2f} · "
                          f"{best_lib['n_matched']}/{best_lib['n_ref']}" if best_lib
@@ -960,8 +999,18 @@ with st.sidebar:
     with st.expander("🎯 Идентификация", expanded=False):
         id_tolerance_ppm = st.number_input("Толеранс за идентификация (ppm)", min_value=0.5,
                                            max_value=50.0, value=10.0, step=0.5)
+        id_method = st.radio(
+            "Метод на идентификация",
+            ["📗 Библиотека, иначе само молекулен йон", "🧩 Правила + фрагментация (строго)"],
+            key="keep_id_method",
+            help="📗 Ако в референтната библиотека има съединение със същия молекулен йон и "
+                 "спектърът съвпада (cosine ≥ прага) — то е резултатът (Ниво 2a). Ако няма — "
+                 "кандидатите са само по молекулния йон ([M−H]⁻ / [M+H]⁺, точна маса, без "
+                 "хипотетични захари и адукти), Ниво 3. 🧩 Досегашният строг режим: база + "
+                 "правила за фрагментация.")
+        LIB_ION = id_method.startswith("📗")
         strict_id = st.checkbox(
-            "Строга идентификация (препоръчително)", value=True,
+            "Строга идентификация (препоръчително)", value=True, disabled=LIB_ION,
             help="Кандидатът се приема само ако молекулният йон И спектърът го позволяват: "
                  "хипотетична захар/ацил (без цялото съединение в базата) — само ако се вижда "
                  "йонът на аглукона; адукт различен от [M−H]⁻/[M+H]⁺ (формиат, Cl, Na, димер, "
@@ -1169,7 +1218,8 @@ def _lcms_process(run, pol, P, blank_run=None, progress_text="", orig_run=None):
         f["ident"], f["cands"], f["rejected"] = lcms_identify_feature(
             f, f["spec_mz"], f["spec_int"], ionization_mode, id_tolerance_ppm, DB,
             max_conjugates, adduct_list, ms1_pool=f["ms1_pool"],
-            is_msms=f["spec_src"].startswith("MS2"), strict=strict_id, lib_hits=f["lib_hits"])
+            is_msms=f["spec_src"].startswith("MS2"), strict=strict_id, lib_hits=f["lib_hits"],
+            ion_only=LIB_ION)
     prog.empty()
     feats.sort(key=lambda d: d["rt"])
     return feats
@@ -1416,7 +1466,7 @@ if PAGE == "lcms":
             chart_slot = st.empty()
 
             res_key = (run.path, run.n_scans, getattr(blank_run, "path", None), view_pol,
-                       bool(run_view is not run), strict_id,
+                       bool(run_view is not run), strict_id, LIB_ION,
                        ionization_mode, id_tolerance_ppm, max_conjugates, tuple(adduct_list),
                        len(DB), len(LIB_ALL), lib_min_cos, lib_rt_tol,
                        tuple(sorted((k, str(v)) for k, v in P.items())))
@@ -2005,6 +2055,20 @@ if PAGE == "spectrum" and spectrum_source is not None:
                 _lib_hits = lib_search(precursor_mz, df_filtered["m/z"].tolist(),
                                        df_filtered["Rel. Abundance"].tolist(), polarity_sign,
                                        rt=lcms_spec.get("rt"))
+                _lib_best = next((h for h in (_lib_hits or []) if h["passed"]), None)
+                if LIB_ION:
+                    if _lib_best:
+                        _e = _lib_best["entry"]
+                        st.success(
+                            f"✅ **{_e['name']}** ({_e['formula'] or '—'}, {_e['adduct']}) — "
+                            f"молекулният йон съвпада ({_lib_best['ppm']:+.2f} ppm) и спектърът "
+                            f"съвпада с библиотечния (cosine {_lib_best['cosine']:.2f}, "
+                            f"{_lib_best['n_matched']}/{_lib_best['n_ref']} фрагмента). "
+                            f"{_lib_best['level']}. Източник: {_e['source'] or '—'}")
+                    else:
+                        st.info("📗 В библиотеката няма спектър, който да съвпада едновременно по "
+                                "молекулен йон и фрагменти — кандидатите по-долу са **само по "
+                                "молекулния йон** (точна маса, Ниво 3).")
                 if _lib_hits:
                     st.markdown("#### 📗 Референтна библиотека")
                     show_library_hits(_lib_hits, df_filtered["m/z"].tolist(),
@@ -2017,10 +2081,17 @@ if PAGE == "spectrum" and spectrum_source is not None:
                 _pool = df_filtered["m/z"].tolist()
                 if spectrum_source == "lcms" and lcms_spec.get("ms1_pool") is not None:
                     _pool += list(lcms_spec["ms1_pool"])
-                _kept, id_rejected = rank_candidates(
-                    precursor_mz, fragment_mzs, peak_intensities, ionization_mode,
-                    id_tolerance_ppm, DB, max_conjugates, adduct_list, pool=_pool,
-                    is_msms=_is_msms, strict=strict_id)
+                if LIB_ION:
+                    st.markdown("#### 🎯 Кандидати само по молекулния йон"
+                                + (" (за сравнение)" if _lib_best else ""))
+                    _kept, id_rejected = ion_only_rank(
+                        precursor_mz, fragment_mzs, peak_intensities, ionization_mode,
+                        id_tolerance_ppm, DB)
+                else:
+                    _kept, id_rejected = rank_candidates(
+                        precursor_mz, fragment_mzs, peak_intensities, ionization_mode,
+                        id_tolerance_ppm, DB, max_conjugates, adduct_list, pool=_pool,
+                        is_msms=_is_msms, strict=strict_id)
                 id_matches = [k[2] for k in _kept]
                 id_df = pd.DataFrame()
                 if id_rejected:
@@ -2090,6 +2161,12 @@ if PAGE == "spectrum" and spectrum_source is not None:
                             "_key": str((m["name"], m["match_type"])),
                         })
                     id_df = pd.DataFrame(rows).sort_values(by="Доверие (score)", ascending=False)
+                    if LIB_ION:
+                        id_df["Ниво на идентификация"] = ION_ONLY_LEVEL
+                        id_df["_msi_why"] = ("само точната маса на молекулния йон; изомерите с "
+                                             "еднаква формула не се различават")
+                        id_df = id_df.sort_values(by=["Грешка (ppm)", "Доверие (score)"],
+                                                  ascending=[True, False])
 
                     # HRMS не различава изомери с еднаква брутна формула, затова
                     # по подразбиране те се показват групирани, а не като
@@ -2112,7 +2189,9 @@ if PAGE == "spectrum" and spectrum_source is not None:
                                          "Доверие (score)": "max",
                                          "Ниво на доверие": "first",
                                          "Ниво на идентификация": "first"})
-                                   .sort_values(by="Доверие (score)", ascending=False))
+                                   .sort_values(by=(["Грешка (ppm)", "Доверие (score)"] if LIB_ION
+                                                    else ["Доверие (score)"]),
+                                                ascending=([True, False] if LIB_ION else [False])))
                         show_df = grouped[["Съединение", "Формула", "Клас", "Част",
                                            "Адукт", "Грешка (ppm)", "Диагностични йони",
                                            "Обяснени пикове", "Обяснен интензитет (%)",
@@ -2140,9 +2219,17 @@ if PAGE == "spectrum" and spectrum_source is not None:
                                "идентификация.")
 
                     top = id_df.iloc[0]
-                    st.success(f"🏆 Най-вероятен кандидат: **{top['Съединение']}** "
-                               f"({top['Формула']}, {top['Тип съвпадение']}) — "
-                               f"доверие {top['Доверие (score)']}%")
+                    if LIB_ION and _lib_best:
+                        st.caption("Идентификацията е по библиотеката (горе). Таблицата показва "
+                                   "всички съединения със същия молекулен йон — за сравнение.")
+                    elif LIB_ION:
+                        st.success(f"🎯 Кандидат по молекулния йон: **{top['Съединение']}** "
+                                   f"({top['Формула']}, {top['Адукт']}) — грешка "
+                                   f"{top['Грешка (ppm)']:.2f} ppm · Ниво 3 (само точна маса)")
+                    else:
+                        st.success(f"🏆 Най-вероятен кандидат: **{top['Съединение']}** "
+                                   f"({top['Формула']}, {top['Тип съвпадение']}) — "
+                                   f"доверие {top['Доверие (score)']}%")
                     if top["_synonyms"] != "—":
                         st.caption(f"Други изписвания в литературата: {top['_synonyms']}")
                     st.markdown(f"**{top['Ниво на идентификация']}** — {top['_msi_why']}. "
