@@ -985,16 +985,47 @@ def odb_analog(precursor_mz, mz_list, int_list, pol):
                              prec_ppm=id_tolerance_ppm)
 
 
+import re as _re
+_CODE_NAME = _re.compile(r"^[A-Z]{1,5}[-_]?\d{3,}")
+
+
+@st.cache_data(show_spinner=False, ttl=7 * 24 * 3600)
+def _pubchem_title(inchikey):
+    """Тривиалното име по InChIKey (PubChem); при липса на интернет — празно."""
+    import json as _json
+    import urllib.request as _ur
+    try:
+        url = ("https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/inchikey/"
+               f"{inchikey}/property/Title/JSON")
+        with _ur.urlopen(url, timeout=6) as r:
+            return _json.load(r)["PropertyTable"]["Properties"][0].get("Title", "")
+    except Exception:
+        return ""
+
+
+def _display_name(h):
+    """Някои записи в MassBank (напр. RIKEN „NP-000062“) са с кодови имена —
+    тогава се взема името от PubChem по InChIKey."""
+    if h.get("_named") or not _CODE_NAME.match(h["name"]):
+        return h["name"]
+    h["_named"] = True
+    t = _pubchem_title(h["inchikey"]) if h["inchikey"] else ""
+    return f"{t} [{h['name']}]" if t else f"{h['name']} (кодово име — виж PubChem)"
+
+
 def odb_table(hits):
     return pd.DataFrame([{
-        "Съединение": h["name"], "Формула": h["formula"] or "—", "Адукт": h["adduct"] or "—",
+        "Съединение": _display_name(h),
+        "Формула": h["formula"] or "—", "Адукт": h["adduct"] or "—",
         "Съвпадение (%)": round(100 * h["score"], 1),
         "Фрагменти": f"{h['n_matched']}/{h['n_query']}",
         **({"Δ (Da)": h["delta"], "Тълкуване на Δ": (h["explain"][0]["text"] if h.get("explain") else "неизвестна"),
             "Предполагаема формула": (h["explain"][0]["formula"] if h.get("explain") else "") or "—"}
            if h["kind"] == "analog" else {"Δ прекурсор (ppm)": h["ppm"]}),
         "Приет": "✔" if h["passed"] else "",
-        "База": f"{h['db']} {h['id']}", "Уред": h["instr"] or "—"} for h in hits])
+        "База": f"{h['db']} {h['id']}", "Уред": h["instr"] or "—",
+        "PubChem": (f"https://pubchem.ncbi.nlm.nih.gov/#query={h['inchikey']}" if h["inchikey"]
+                    else None)} for h in hits])
 
 
 def odb_mirror(q_mz, q_int, hit, prec):
@@ -1017,18 +1048,37 @@ def odb_mirror(q_mz, q_int, hit, prec):
     return fig
 
 
-def show_open_db(precursor_mz, mz_list, int_list, pol, key):
+def show_open_db(precursor_mz, mz_list, int_list, pol, key, allow_analog=True):
     """Секция „Отворени бази“: идентично търсене, а ако няма съвпадение — аналози.
     Връща (най-добро идентично приeто съвпадение или None, списък аналози)."""
     if not use_open_db:
         return None, []
     if not OPEN_DBS:
-        st.caption("🌐 Няма заредена отворена база (MassBank / MoNA / GNPS) — изтегли или внеси "
-                   "от **📚 Библиотека → 🌐 Отворени бази**.")
+        st.markdown("#### 🌐 Отворени спектрални бази")
+        c1, c2 = st.columns([3, 1.3])
+        c1.info("Няма заредена отворена база. Изтегли MassBank (~106 000 спектъра, ~1 мин) — или "
+                "внеси MoNA/GNPS от **📚 Библиотека → 🌐 Отворени бази**.")
+        if c2.button("⬇️ Изтегли MassBank сега", key=f"odb_quick_dl_{key}"):
+            bar = st.progress(0.0, text="Изтегляне…")
+
+            def _pg(stage, n, total):
+                if stage == "download" and total:
+                    bar.progress(min(1.0, n / total), text=f"Изтегляне… {n / 1e6:.0f} / {total / 1e6:.0f} MB")
+                elif stage != "download":
+                    bar.progress(1.0, text=f"Обработка… {n} спектъра")
+            try:
+                sdb.download_massbank(_pg)
+                _load_open_dbs.clear()
+                st.rerun()
+            except Exception as e:
+                bar.empty()
+                st.error(f"Неуспешно изтегляне: {e}")
         return None, []
     st.markdown("#### 🌐 Отворени спектрални бази ("
                 + ", ".join(f"{d.name}: {len(d):,}".replace(",", " ") for d in OPEN_DBS) + " спектъра)")
     ids = odb_identity(precursor_mz, mz_list, int_list, pol)
+    for _h in ids[:6]:
+        _h["name"] = _display_name(_h)
     best = next((h for h in ids if h["passed"]), None)
     analogs = []
     if best:
@@ -1039,15 +1089,19 @@ def show_open_db(precursor_mz, mz_list, int_list, pol, key):
                        f"{lib_min_cos * 100:.0f} % съвпадение.")
         else:
             st.caption("Няма спектър със същия прекурсор в отворените бази.")
-        analogs = odb_analog(precursor_mz, mz_list, int_list, pol)
+        analogs = odb_analog(precursor_mz, mz_list, int_list, pol) if allow_analog else []
+        for _h in analogs[:6]:
+            _h["name"] = _display_name(_h)
         ok = [h for h in analogs if h["passed"]]
         if ok:
             st.info("🔀 " + sdb.describe(ok[0]))
-        elif use_analog:
+        elif use_analog and allow_analog:
             st.caption("Няма и структурен аналог над прага (modified cosine).")
     shown = ids if ids else analogs
     if shown:
-        st.dataframe(odb_table(shown), **WIDE, hide_index=True)
+        st.dataframe(odb_table(shown), **WIDE, hide_index=True,
+                     column_config={"PubChem": st.column_config.LinkColumn(
+                         "PubChem", display_text="отвори")})
         opts = [f"{i + 1}. {h['name'][:60]} · {h['score'] * 100:.0f} %" for i, h in enumerate(shown)]
         pick = st.selectbox("Огледален спектър:", opts, key=f"odb_pick_{key}")
         st.plotly_chart(odb_mirror(mz_list, int_list, shown[opts.index(pick)], precursor_mz),
@@ -1726,6 +1780,9 @@ if PAGE == "lcms":
                     if fsel.get("lib_hits"):
                         show_library_hits(fsel["lib_hits"], fsel["spec_mz"], fsel["spec_int"],
                                           key="lc_lib_mirror")
+                    show_open_db(fsel["mz"], list(fsel["spec_mz"]), list(fsel["spec_int"]),
+                                 view_pol or ("-" if ionization_mode in NEGATIVE_MODES else "+"),
+                                 "lc", allow_analog=not any(h["passed"] for h in (fsel.get("lib_hits") or [])))
                     if fsel.get("rejected") is not None and not fsel["rejected"].empty:
                         with st.expander(f"🚫 Отхвърлени кандидати ({len(fsel['rejected'])}) — "
                                          f"съвпадат по маса, но са невъзможни или непотвърдени"):
@@ -2193,11 +2250,10 @@ if PAGE == "spectrum" and spectrum_source is not None:
                                       df_filtered["Rel. Abundance"].tolist(), key="spec_lib_mirror")
                 elif LIB_ALL:
                     st.caption("📗 В референтната библиотека няма спектър с този прекурсор.")
-                _odb_best, _odb_an = (None, [])
-                if not _lib_best:
-                    _odb_best, _odb_an = show_open_db(precursor_mz, df_filtered["m/z"].tolist(),
-                                                      df_filtered["Rel. Abundance"].tolist(),
-                                                      polarity_sign, "spec")
+                _odb_best, _odb_an = show_open_db(precursor_mz, df_filtered["m/z"].tolist(),
+                                                  df_filtered["Rel. Abundance"].tolist(),
+                                                  polarity_sign, "spec",
+                                                  allow_analog=not _lib_best)
                 _any_best = _lib_best or _odb_best
                 if LIB_ION:
                     st.markdown("#### 🏁 Резултат")
