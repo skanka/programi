@@ -559,7 +559,8 @@ def describe(hit):
     """Изречението за потребителя."""
     pct = f"{hit['score'] * 100:.0f} %"
     if hit["kind"] == "identity":
-        return (f"Съвпадение {pct} със спектъра на {hit['name']}"
+        return (f"Молекулният йон съвпада ({hit['ppm']:+.2f} ppm) и масспектърът съвпада "
+                f"{pct} със спектъра на {hit['name']}"
                 + (f" ({hit['formula']})" if hit["formula"] else "")
                 + f" — {hit['n_matched']}/{hit['n_query']} фрагмента, {hit['db']} {hit['id']}")
     ex = hit.get("explain") or []

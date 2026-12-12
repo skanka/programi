@@ -972,7 +972,7 @@ def odb_identity(precursor_mz, mz_list, int_list, pol):
         return []
     return sdb.identity_search(OPEN_DBS, np.asarray(mz_list, float), np.asarray(int_list, float),
                                float(precursor_mz), -1 if pol == "-" else 1,
-                               prec_ppm=id_tolerance_ppm, frag_tol=odb_frag_tol,
+                               prec_ppm=odb_prec_ppm, frag_tol=odb_frag_tol,
                                min_score=lib_min_cos)
 
 
@@ -982,7 +982,7 @@ def odb_analog(precursor_mz, mz_list, int_list, pol):
     return sdb.analog_search(OPEN_DBS, np.asarray(mz_list, float), np.asarray(int_list, float),
                              float(precursor_mz), -1 if pol == "-" else 1,
                              frag_tol=odb_frag_tol, min_score=lib_min_cos,
-                             prec_ppm=id_tolerance_ppm)
+                             prec_ppm=odb_prec_ppm)
 
 
 import re as _re
@@ -1019,9 +1019,10 @@ def odb_table(hits):
         "Формула": h["formula"] or "—", "Адукт": h["adduct"] or "—",
         "Съвпадение (%)": round(100 * h["score"], 1),
         "Фрагменти": f"{h['n_matched']}/{h['n_query']}",
-        **({"Δ (Da)": h["delta"], "Тълкуване на Δ": (h["explain"][0]["text"] if h.get("explain") else "неизвестна"),
+        **({"Молекулен йон": f"{h['ref_prec']:.4f} (Δ {h['delta']:+.4f} Da — различен)",
+            "Δ (Da)": h["delta"], "Тълкуване на Δ": (h["explain"][0]["text"] if h.get("explain") else "неизвестна"),
             "Предполагаема формула": (h["explain"][0]["formula"] if h.get("explain") else "") or "—"}
-           if h["kind"] == "analog" else {"Δ прекурсор (ppm)": h["ppm"]}),
+           if h["kind"] == "analog" else {"Молекулен йон": f"{h['ref_prec']:.4f} ({h['ppm']:+.2f} ppm ✔)"}),
         "Приет": "✔" if h["passed"] else "",
         "База": f"{h['db']} {h['id']}", "Уред": h["instr"] or "—",
         "PubChem": (f"https://pubchem.ncbi.nlm.nih.gov/#query={h['inchikey']}" if h["inchikey"]
@@ -1077,6 +1078,9 @@ def show_open_db(precursor_mz, mz_list, int_list, pol, key, allow_analog=True):
     st.markdown("#### 🌐 Отворени спектрални бази ("
                 + ", ".join(f"{d.name}: {len(d):,}".replace(",", " ") for d in OPEN_DBS) + " спектъра)")
     ids = odb_identity(precursor_mz, mz_list, int_list, pol)
+    st.caption(f"Стъпка 1 — молекулен йон {precursor_mz:.4f} ± {odb_prec_ppm:g} ppm: "
+               f"{len(ids)} съединения в базата. Стъпка 2 — сравнение на масспектъра "
+               f"(cosine, праг {lib_min_cos * 100:.0f} %).")
     for _h in ids[:6]:
         _h["name"] = _display_name(_h)
     best = next((h for h in ids if h["passed"]), None)
@@ -1085,16 +1089,18 @@ def show_open_db(precursor_mz, mz_list, int_list, pol, key, allow_analog=True):
         st.success("✅ " + sdb.describe(best))
     else:
         if ids:
-            st.caption(f"Спектри със същия прекурсор: {len(ids)}, но никой не надхвърля "
-                       f"{lib_min_cos * 100:.0f} % съвпадение.")
+            st.warning(f"Молекулният йон съвпада (≤ {odb_prec_ppm:g} ppm) с {len(ids)} "
+                       f"съединения, но масспектърът не съвпада с никое над "
+                       f"{lib_min_cos * 100:.0f} % — няма идентификация от базата.")
         else:
-            st.caption("Няма спектър със същия прекурсор в отворените бази.")
+            st.caption(f"Няма съединение с молекулен йон в рамките на {odb_prec_ppm:g} ppm.")
         analogs = odb_analog(precursor_mz, mz_list, int_list, pol) if allow_analog else []
         for _h in analogs[:6]:
             _h["name"] = _display_name(_h)
         ok = [h for h in analogs if h["passed"]]
         if ok:
-            st.info("🔀 " + sdb.describe(ok[0]))
+            st.info("🔀 Структурен аналог (молекулният йон е РАЗЛИЧЕН — не е идентификация, а "
+                    "насока): " + sdb.describe(ok[0]))
         elif use_analog and allow_analog:
             st.caption("Няма и структурен аналог над прага (modified cosine).")
     shown = ids if ids else analogs
@@ -1225,7 +1231,12 @@ with st.sidebar:
                                  key="keep_use_analog",
                                  help="Modified cosine: сходна фрагментация при прекурсор, "
                                       "изместен с Δ; Δ се тълкува (CH2, O, хексоза, …).")
-        odb_frag_tol = st.number_input("Толеранс на фрагментите (Da)", 0.001, 0.1, 0.01, 0.001,
+        odb_prec_ppm = st.number_input(
+            "1) Молекулен йон — макс. грешка (ppm)", 1.0, 50.0, 10.0, 0.5, key="keep_odb_ppm",
+            help="Основно правило: от базата се вземат САМО спектрите, чийто молекулен йон "
+                 "(прекурсор) се различава от твоя с не повече от толкова ppm. Едва след това "
+                 "се сравнява масспектърът (фрагментите).")
+        odb_frag_tol = st.number_input("2) Фрагменти — толеранс (Da)", 0.001, 0.1, 0.01, 0.001,
                                        format="%.3f", key="keep_odb_tol")
 
     with st.expander("🧮 Формули, фрагменти, загуби", expanded=False):
@@ -1652,6 +1663,7 @@ if PAGE == "lcms":
             res_key = (run.path, run.n_scans, getattr(blank_run, "path", None), view_pol,
                        bool(run_view is not run), strict_id, LIB_ION,
                        use_open_db, len(OPEN_DBS), sum(len(d) for d in OPEN_DBS), odb_frag_tol,
+                       odb_prec_ppm,
                        ionization_mode, id_tolerance_ppm, max_conjugates, tuple(adduct_list),
                        len(DB), len(LIB_ALL), lib_min_cos, lib_rt_tol,
                        tuple(sorted((k, str(v)) for k, v in P.items())))
